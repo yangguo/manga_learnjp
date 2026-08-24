@@ -21,6 +21,7 @@ CI 通过 `npm run check:docs`(`scripts/check-docs-index.mjs`)校验本索引列
 - **Yomitan 右侧取词区** — 右栏改造为 Yomitan 可取词区(顶部聚焦卡 / 中部分析 / 底部全文)。 [spec](specs/2026-07-09-yomitan-right-side-lookup-design.md) · [plan](plans/2026-07-09-yomitan-right-side-lookup.md)
 - **音色与阅读连续性** — 会话内验证音色、打开生词本不卸载阅读器、重选目录恢复阅读位置。 [spec](specs/2026-07-11-mokuro-speech-and-reading-continuity-design.md) · [plan](plans/2026-07-11-mokuro-speech-and-reading-continuity.md)
 - **Web Speech 懒验证** — 移除全量音色预验证,首次朗读与单音色按需验证并自动回退。 [spec](specs/2026-07-11-speech-lazy-validation-design.md) · [plan](plans/2026-07-11-speech-lazy-validation.md)
+- **页面切换后的音色保留** — 忽略页面切换取消后迟到的 Web Speech 错误,避免误删或取消选择已用音色。 [plan](plans/2026-07-18-preserve-speech-voice-on-page-change.md)
 
 ## JLPT 等级、词汇与语法
 
