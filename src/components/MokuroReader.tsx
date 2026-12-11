@@ -11,7 +11,6 @@ import {
   Languages,
   Layers,
   Loader2,
-  RotateCw,
   Search,
   Trash2,
   Volume2,
@@ -19,6 +18,12 @@ import {
   Zap
 } from 'lucide-react'
 import toast from 'react-hot-toast'
+import { createPortal } from 'react-dom'
+import { useTranslationPreference, useWideReader } from './reader-preferences'
+import PredicateDetails from './PredicateDetails'
+import type { Predicate } from '@/lib/predicates'
+import { splitTextIntoSentences } from '@/lib/text-batching'
+import { createPredicatePages, predicatePageName } from '@/lib/mokuro-predicates'
 import MokuroAnalysisPanel from '@/components/MokuroAnalysisPanel'
 import { useMokuroKeyboardNav } from '@/components/useMokuroKeyboardNav'
 import { useSpeech } from '@/components/useSpeech'
@@ -335,9 +340,19 @@ export default function MokuroReader() {
   const [selectedBlock, setSelectedBlock] = useState<SelectedMokuroBlock | null>(null)
   const [analysisCache, setAnalysisCache] = useState<Record<string, AnalysisResult>>({})
   const analysisCacheRef = useRef<Record<string, AnalysisResult>>({})
-  const [activeAnalysis, setActiveAnalysis] = useState<AnalysisResult | null>(null)
+  const wide = useWideReader()
+  const [sheetOpen, setSheetOpen] = useState(false)
+  const sheetOrigin = useRef(0)
+  const openSheet = () => {
+    if (!wide && !sheetOpen) sheetOrigin.current = window.scrollY
+    setSheetOpen(true)
+  }
+  const [sentenceIndex, setSentenceIndex] = useState(0)
+  const [showTranslation, toggleTranslation] = useTranslationPreference()
+  const [predicateCache] = useState(() => new Map<string, Predicate[]>())
+  const predicatePages = useRef<ReturnType<typeof createPredicatePages> | null>(null)
   const [analysisLanguage, setAnalysisLanguage] = useState<AnalysisLanguage>('zh')
-  const [isAnalyzing, setIsAnalyzing] = useState(false)
+  const [pendingKey, setPendingKey] = useState<string | null>(null)
   const [isBatchAnalyzing, setIsBatchAnalyzing] = useState(false)
   const [batchProgress, setBatchProgress] = useState<BatchProgress | null>(null)
   const [batchFailures, setBatchFailures] = useState<BatchFailure[]>([])
@@ -525,14 +540,9 @@ export default function MokuroReader() {
     }
   }, [analysisLanguage, mokuroFile, mokuroName])
 
-  useEffect(() => {
-    if (!selectedBlock) {
-      setActiveAnalysis(null)
-      return
-    }
-
-    setActiveAnalysis(analysisCache[getCacheKey(selectedBlock)] ?? null)
-  }, [analysisCache, getCacheKey, selectedBlock])
+  const selectedKey = selectedBlock ? getCacheKey(selectedBlock) : null
+  const activeAnalysis = selectedKey ? analysisCache[selectedKey] : null
+  const isAnalyzing = !!selectedKey && pendingKey === selectedKey
 
   // Reset the analysis panel scroll when the selected block or its analysis
   // state changes, so the translation at the top stays visible instead of
@@ -602,6 +612,24 @@ export default function MokuroReader() {
       mokuroName: plan.mokuroFile.name,
       directoryName: selectedDirectoryName
     })
+    const bookDirectory = directoryHandleRef.current
+    const importedPages = new Map(files.filter(f => /(?:^|\/)mokuro-analysis-cache\/predicates-\d+\.json$/.test(f.webkitRelativePath ?? '')).map(f => [f.name, f.file]))
+    const localKey = (page: number) => `${progressKey}:${predicatePageName(page)}`
+    predicateCache.clear()
+    predicatePages.current = createPredicatePages({
+      read: async page => {
+        const file = importedPages.get(predicatePageName(page))
+        return (!bookDirectory && localStorage.getItem(localKey(page))) || (file ? await file.text() : null)
+      },
+      write: async (page, content) => {
+        if (!bookDirectory) { localStorage.setItem(localKey(page), content); return }
+        const dir = await bookDirectory.getDirectoryHandle(MOKURO_ANALYSIS_CACHE_DIRNAME, { create: true })
+        const file = await dir.getFileHandle(predicatePageName(page), { create: true })
+        const writer = await file.createWritable()
+        await writer.write(content)
+        await writer.close()
+      }
+    })
     let restoredProgress = { pageIndex: 0, selectedBlockIndex: null as number | null }
     try {
       restoredProgress = restoreMokuroProgress(window.localStorage.getItem(progressKey), parsedMokuro)
@@ -645,7 +673,8 @@ export default function MokuroReader() {
       : null)
     analysisCacheRef.current = loadedCache
     setAnalysisCache(loadedCache)
-    setActiveAnalysis(null)
+    setSheetOpen(false)
+    setSentenceIndex(0)
     setBatchProgress(null)
     setBatchFailures([])
     setBatchRangeFrom('1')
@@ -706,6 +735,7 @@ export default function MokuroReader() {
     cancelSpeech()
     const nextPage = Math.min(Math.max(pageIndex, 0), mokuroFile.pages.length - 1)
     setCurrentPageIndex(nextPage)
+    setSheetOpen(false)
     setSelectedBlock(null)
     if (!isBatchAnalyzing) {
       setBatchProgress(null)
@@ -717,6 +747,8 @@ export default function MokuroReader() {
     const cacheKey = getCacheKey(selection)
     const cached = analysisCache[cacheKey]
 
+    if (selectedKey !== cacheKey) setSentenceIndex(0)
+    openSheet()
     setSelectedBlock(selection)
     setError(null)
 
@@ -726,12 +758,10 @@ export default function MokuroReader() {
     speakSelection(selection.text)
 
     if (cached && !force) {
-      setActiveAnalysis(cached)
       return
     }
 
-    setIsAnalyzing(true)
-    setActiveAnalysis(null)
+    setPendingKey(cacheKey)
 
     try {
       const result = await analyzeText(selection.text, {
@@ -744,7 +774,6 @@ export default function MokuroReader() {
       }
       analysisCacheRef.current = nextCache
       setAnalysisCache(nextCache)
-      setActiveAnalysis(result)
       await persistPageCache(selection.pageIndex, nextCache)
       toast.success(analysisLanguage === 'zh' ? '已完成分析' : 'Analysis complete')
     } catch (analysisError) {
@@ -752,7 +781,7 @@ export default function MokuroReader() {
       setError(message)
       toast.error(message)
     } finally {
-      setIsAnalyzing(false)
+      setPendingKey(key => key === cacheKey ? null : key)
     }
   }
 
@@ -935,7 +964,7 @@ export default function MokuroReader() {
     }
   }
 
-  const analyzePageRange = async () => {
+  const analyzePageRange = async (predicatesOnly = false) => {
     if (!mokuroFile || isBatchAnalyzing) return
 
     const range = clampPageRange(
@@ -985,6 +1014,22 @@ export default function MokuroReader() {
             currentPage: pageIdx + 1
           }))
 
+          if (predicatesOnly) {
+            const store = predicatePages.current
+            if (!store) throw new Error('Missing predicate cache')
+            let completed = 0
+            let skipped = 0
+            for (const block of blocks) {
+              if (batchAbortController.signal.aborted) { cancelled = true; break }
+              const cached = analysisCacheRef.current[getCacheKey({ pageIndex: pageIdx, blockIndex: block.blockIndex, text: block.text })]
+              const targets = cached?.sentences.length ? cached.sentences.map(s => s.sentence) : splitTextIntoSentences(block.text)
+              const result = await store.fill(pageIdx, block.blockIndex, block.text, targets, selectedProvider, analysisLanguage, batchAbortController.signal)
+              if (result.skipped) skipped++
+              else completed++
+              setBatchProgress({ total: blocks.length, completed, skipped, failed: 0, currentPage: pageIdx + 1, totalPages: range.to - range.from + 1 })
+            }
+            continue
+          }
           const result = await analyzePageBlocks({
             pageIndex: pageIdx,
             blocks,
@@ -1016,6 +1061,7 @@ export default function MokuroReader() {
         toast.success(t.rangeComplete)
       }
     } catch (rangeError) {
+      if (batchAbortController.signal.aborted) { toast(t.rangeCancelled); return }
       const message = rangeError instanceof Error ? rangeError.message : 'Failed to analyze page range'
       setError(message)
       toast.error(message)
@@ -1036,6 +1082,8 @@ export default function MokuroReader() {
   const selectBlock = (blockIndex: number) => {
     const block = currentBlocks.find(b => b.blockIndex === blockIndex)
     if (!block || !block.text) return
+    setSentenceIndex(0)
+    openSheet()
     setSelectedBlock({ pageIndex: currentPageIndex, blockIndex, text: block.text })
     // Keyboard navigation highlights a block without analyzing it; read it
     // aloud anyway so moving the highlight speaks the block under it.
@@ -1105,7 +1153,8 @@ export default function MokuroReader() {
     setSelectedBlock(null)
     analysisCacheRef.current = {}
     setAnalysisCache({})
-    setActiveAnalysis(null)
+    setSheetOpen(false)
+    setSentenceIndex(0)
     setBatchProgress(null)
     setBatchRangeFrom('1')
     setBatchRangeTo('1')
@@ -1118,6 +1167,69 @@ export default function MokuroReader() {
     blockIndex: block.blockIndex,
     text: block.text
   })]).length
+
+  const zh = analysisLanguage === 'zh'
+  const sentences = activeAnalysis?.sentences ?? []
+  const choices = sentences.length ? sentences.map(item => item.sentence) : splitTextIntoSentences(selectedBlock?.text ?? '')
+  const index = Math.min(sentenceIndex, Math.max(choices.length - 1, 0))
+  const text = choices[index] ?? selectedBlock?.text ?? ''
+  const sentence = sentences[index]
+  const scoped = activeAnalysis && sentence
+    ? { ...activeAnalysis, extractedText: text, sentences: [sentence], translation: sentence.translation, summary: sentence.context }
+    : null
+  const predicateKey = JSON.stringify([mokuroName, selectedKey, selectedBlock?.text, text])
+  const currentBlockPosition = keyboardBlockIndices.indexOf(selectedBlock?.blockIndex ?? -1)
+  const closeSheet = () => {
+    setSheetOpen(false)
+    pageContainerRef.current?.querySelector<HTMLButtonElement>(`[data-block-index="${selectedBlock?.blockIndex}"]`)?.focus({ preventScroll: true })
+    window.scrollTo({ top: sheetOrigin.current, behavior: 'instant' })
+  }
+  const panel = (
+    <aside ref={analysisScrollRef} aria-label={t.selectedText} className={wide
+      ? 'sticky top-4 max-h-[calc(100vh-2rem)] min-w-0 self-start overflow-y-auto rounded-2xl border border-white/10 bg-gray-950 p-4'
+      : 'fixed inset-x-0 bottom-0 z-50 max-h-[62dvh] overflow-y-auto overscroll-contain rounded-t-2xl border border-white/20 bg-gray-950 p-4 pb-[max(1rem,env(safe-area-inset-bottom))] text-white shadow-xl'}>
+      <div className="sticky top-0 z-10 flex flex-wrap items-center justify-between gap-2 bg-gray-950 py-2 text-sm">
+        <span className="text-gray-400">{t.selectedText}</span>
+        {!wide && <button type="button" onClick={closeSheet} className="rounded border border-white/20 px-3 py-2">{zh ? '收起' : 'Close'}</button>}
+      </div>
+      {selectedBlock ? <>
+        <p lang="ja" className="whitespace-pre-wrap break-words font-japanese text-xl leading-relaxed text-white">{selectedBlock.text}</p>
+        {!wide && <div className="my-2 flex gap-4 text-sm">
+          {([-1, 1] as const).map(step => {
+            const target = keyboardBlockIndices[currentBlockPosition + step]
+            return <button key={step} type="button" disabled={target == null} className="py-2 disabled:opacity-40"
+              onClick={() => { const block = currentBlocks.find(item => item.blockIndex === target); if (block) handleBlockSelect(target, block.text) }}>
+              {step < 0 ? (zh ? '上一气泡' : 'Previous bubble') : (zh ? '下一气泡' : 'Next bubble')}
+            </button>
+          })}
+        </div>}
+        {choices.length > 1 && <div className="my-3 space-y-1">
+          {choices.map((choice, i) => <button key={i} type="button" lang="ja" aria-pressed={i === index} onClick={() => setSentenceIndex(i)}
+            className={`block w-full rounded p-2 text-left font-japanese ${i === index ? 'bg-amber-400/20 text-amber-100' : 'bg-white/5 text-gray-200'}`}>
+            {choice}
+          </button>)}
+        </div>}
+        <div className="my-2 flex flex-wrap gap-3 text-sm">
+          {scoped?.translation && <button type="button" aria-expanded={showTranslation} onClick={toggleTranslation} className="py-2 text-cyan-300">
+            {showTranslation ? (zh ? '收起译文' : 'Hide translation') : (zh ? '显示译文' : 'Show translation')}
+          </button>}
+          <button type="button" disabled={isAnalyzing || isBatchAnalyzing} onClick={() => void analyzeSelection(selectedBlock, true)} className="py-2 text-gray-400">
+            {isAnalyzing ? t.analyzing : t.reanalyze}
+          </button>
+        </div>
+        {text && <PredicateDetails key={predicateKey} cacheKey={predicateKey} cache={predicateCache} sentence={text} provider={selectedProvider} language={analysisLanguage}
+          load={async signal => {
+            const store = predicatePages.current
+            if (!store) throw new Error('Missing predicate cache')
+            const result = await store.fill(selectedBlock.pageIndex, selectedBlock.blockIndex, selectedBlock.text, [text], selectedProvider, analysisLanguage, signal)
+            return result.rows[0]
+          }} />}
+        <div className="mt-3">
+          <MokuroAnalysisPanel analysisResult={scoped} isAnalyzing={isAnalyzing} selectedText={text} language={analysisLanguage} hideSelectedText showTranslation={showTranslation} />
+        </div>
+      </> : <p className="text-gray-400">{t.focusHint}</p>}
+    </aside>
+  )
 
   return (
     <div className="w-full max-w-7xl mx-auto space-y-6">
@@ -1143,6 +1255,7 @@ export default function MokuroReader() {
           <div className="flex flex-col gap-2 sm:flex-row">
             <button
               onClick={handleChooseDirectory}
+              disabled={isBatchAnalyzing}
               className="inline-flex items-center justify-center gap-2 rounded-lg bg-amber-500/20 px-3 py-2 text-sm font-medium text-amber-100 transition-colors hover:bg-amber-500/30"
             >
               <FolderOpen size={16} />
@@ -1150,7 +1263,7 @@ export default function MokuroReader() {
             </button>
             <button
               onClick={resetReader}
-              disabled={!mokuroFile && imageFiles.length === 0}
+              disabled={isBatchAnalyzing || (!mokuroFile && imageFiles.length === 0)}
               className="inline-flex items-center justify-center gap-2 rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-sm font-medium text-gray-200 transition-colors hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-50"
             >
               <Trash2 size={16} />
@@ -1261,6 +1374,9 @@ export default function MokuroReader() {
                   {isBatchAnalyzing ? <Loader2 size={14} className="animate-spin" /> : null}
                   {t.analyzeRange}
                 </button>
+                <button type="button" disabled={isBatchAnalyzing || Number(batchRangeFrom) > Number(batchRangeTo)}
+                  className="rounded-md border border-purple-400/40 px-2 py-1.5 text-sm text-purple-100 disabled:opacity-40"
+                  onClick={() => void analyzePageRange(true)}>{zh ? '补全范围内谓语' : 'Fill missing predicates'}</button>
                 {Number(batchRangeFrom) > Number(batchRangeTo) && !isBatchAnalyzing && (
                   <span className="text-xs text-red-300">{t.rangeInvalid}</span>
                 )}
@@ -1532,57 +1648,7 @@ export default function MokuroReader() {
             </div>
           </section>
 
-          <aside className="min-w-0 flex flex-col gap-4 self-start xl:sticky xl:top-4 xl:max-h-[calc(100vh-2rem)] xl:overflow-hidden">
-            <div className="shrink-0 rounded-2xl border border-white/10 bg-white/5 p-4">
-              <div className="mb-2 flex items-center justify-between gap-2">
-                <p className="text-xs text-gray-500">{t.selectedText}</p>
-                <div className="flex items-center gap-2">
-                  {isAnalyzing && (
-                    <span className="inline-flex items-center gap-1 text-xs text-purple-300">
-                      <Loader2 size={12} className="animate-spin" />
-                      {t.analyzing}
-                    </span>
-                  )}
-                  {selectedBlock && (
-                    <button
-                      type="button"
-                      onClick={() => void analyzeSelection(selectedBlock, true)}
-                      disabled={isAnalyzing || isBatchAnalyzing}
-                      className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/5 px-2 py-1 text-xs font-medium text-gray-200 transition-colors hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-40"
-                    >
-                      {isAnalyzing ? <Loader2 size={12} className="animate-spin" /> : <RotateCw size={12} />}
-                      {t.reanalyze}
-                    </button>
-                  )}
-                </div>
-              </div>
-              {selectedBlock ? (
-                <p
-                  lang="ja"
-                  className="font-japanese text-xl font-medium leading-relaxed text-white whitespace-pre-wrap break-words select-text"
-                >
-                  {selectedBlock.text}
-                </p>
-              ) : (
-                <p className="text-sm text-gray-400">{t.focusHint}</p>
-              )}
-            </div>
-
-            {selectedBlock && (
-              <div
-                ref={analysisScrollRef}
-                className="flex-1 min-h-0 rounded-2xl border border-white/10 bg-white/5 p-4 xl:overflow-y-auto"
-              >
-                <MokuroAnalysisPanel
-                  analysisResult={activeAnalysis}
-                  isAnalyzing={isAnalyzing}
-                  selectedText={selectedBlock.text}
-                  language={analysisLanguage}
-                  hideSelectedText
-                />
-              </div>
-            )}
-          </aside>
+          {wide ? panel : selectedBlock && sheetOpen ? createPortal(panel, document.body) : null}
         </div>
       ) : (
         <div className="rounded-2xl border border-dashed border-white/15 bg-white/5 p-8 text-center">
