@@ -4,6 +4,8 @@ import { runWithTransientAnalysisRetry } from '@/lib/transient-analysis'
 import { type AIProvider, type AnalysisLanguage, type AnalysisResult, type OpenAIFormatSettings, type MangaAnalysisResult, type ReadingModeResult } from '@/lib/types'
 
 interface AnalysisRequest {
+  predicateOnly?: boolean
+  targets?: string[]
   text?: string
   imageBase64?: string
   provider?: AIProvider
@@ -18,7 +20,11 @@ export const maxDuration = 300 // 5 minutes for reading mode analysis
 
 export async function POST(request: NextRequest) {
   try {
-    const { text, imageBase64, provider = 'openai', mangaMode = false, simpleAnalysisMode = false, readingMode = false, analysisLanguage = 'en', excludeN5 = false }: AnalysisRequest = await request.json()
+    const { predicateOnly, targets, text, imageBase64, provider = 'openai', mangaMode = false, simpleAnalysisMode = false, readingMode = false, analysisLanguage = 'en', excludeN5 = false }: AnalysisRequest = await request.json()
+
+    if (predicateOnly && (typeof text !== 'string' || !text.trim() || imageBase64 || (targets !== undefined && (!Array.isArray(targets) || !targets.length || targets.some(t => typeof t !== 'string' || !t.trim()))))) {
+      return NextResponse.json({ error: 'Expected sentence text' }, { status: 400 })
+    }
 
     if (!text && !imageBase64) {
       return NextResponse.json(
@@ -67,6 +73,10 @@ export async function POST(request: NextRequest) {
       try {
         console.log(`🔄 Trying provider: ${currentProvider}`)
 
+        if (predicateOnly) {
+          const analysis = await runWithTransientAnalysisRetry(() => aiService.analyzePredicates(text!, currentProvider, analysisLanguage, targets))
+          return NextResponse.json(analysis)
+        }
         const result = await runWithTransientAnalysisRetry<AnalysisResult | MangaAnalysisResult | ReadingModeResult>(
           async () => {
             if (imageBase64) {

@@ -1,4 +1,5 @@
 import type { AIProvider, AnalysisLanguage, AnalysisResult, OpenAIFormatSettings, ModelSettings, MangaAnalysisResult, PanelSegmentationResult, SegmentedPanel, MangaPanel, ReadingModeResult, SentenceLocation } from './types'
+import { requestPredicates } from './predicates'
 import { ClientPanelSegmentationService } from './client-panel-segmentation'
 import { ImprovedTextDetectionService } from './improved-text-detection'
 import { createImageDataURL, getImageMimeType, extractBase64FromDataURL } from './image-utils'
@@ -1150,6 +1151,10 @@ function validateMangaAnalysisResult(result: any, source: string): boolean {
 }
 
 export class OpenAIService {
+  analyzePredicates(text: string, language: AnalysisLanguage, targets?: string[]) {
+    return requestPredicates(this.chatCompletionsUrl, this.model, this.apiKey, text, language, targets)
+  }
+
   private apiKey: string
   private model: string
   readonly chatCompletionsUrl: string
@@ -1646,6 +1651,10 @@ IMPORTANT:
 
 
 export class OpenAIFormatService {
+  analyzePredicates(text: string, language: AnalysisLanguage, targets?: string[]) {
+    return requestPredicates(this.settings.endpoint + '/chat/completions', this.settings.model, this.settings.apiKey, text, language, targets)
+  }
+
   private settings: OpenAIFormatSettings
 
   constructor(settings: OpenAIFormatSettings) {
@@ -2196,6 +2205,12 @@ IMPORTANT:
 }
 
 export class AIAnalysisService {
+  analyzePredicates(text: string, provider: AIProvider, language: AnalysisLanguage, targets?: string[]) {
+    const service = provider === 'openai' ? this.openaiService : this.openaiFormatService
+    if (!service) throw new Error('Predicate analysis provider unavailable')
+    return service.analyzePredicates(text, language, targets)
+  }
+
   private openaiService?: OpenAIService
   private openaiFormatService?: OpenAIFormatService
   private panelSegmentationService: ClientPanelSegmentationService

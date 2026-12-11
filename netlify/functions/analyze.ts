@@ -8,6 +8,8 @@ const failedEndpoints = new Map<string, number>() // endpoint -> timestamp of la
 const slowEndpoints = new Map<string, number>() // endpoint -> timestamp of last slow response
 
 interface AnalysisRequest {
+  predicateOnly?: boolean
+  targets?: string[]
   text?: string
   imageBase64?: string
   provider?: AIProvider
@@ -100,7 +102,11 @@ export const handler: Handler = async (event: HandlerEvent, context: HandlerCont
   }
 
   try {
-    const { text, imageBase64, provider = 'openai', openaiFormatSettings, modelSettings, apiKeySettings, mangaMode = false, simpleAnalysisMode = false, readingMode = false, analysisLanguage = 'en', excludeN5 = false }: AnalysisRequest = JSON.parse(event.body || '{}')
+    const { predicateOnly, targets, text, imageBase64, provider = 'openai', openaiFormatSettings, modelSettings, apiKeySettings, mangaMode = false, simpleAnalysisMode = false, readingMode = false, analysisLanguage = 'en', excludeN5 = false }: AnalysisRequest = JSON.parse(event.body || '{}')
+
+    if (predicateOnly && (typeof text !== 'string' || !text.trim() || imageBase64 || (targets !== undefined && (!Array.isArray(targets) || !targets.length || targets.some(t => typeof t !== 'string' || !t.trim()))))) {
+      return { statusCode: 400, headers, body: JSON.stringify({ error: 'Expected sentence text' }) }
+    }
 
     if (!text && !imageBase64) {
       return {
@@ -260,6 +266,10 @@ export const handler: Handler = async (event: HandlerEvent, context: HandlerCont
           )
 
         let result: AnalysisResult | MangaAnalysisResult | ReadingModeResult
+        if (predicateOnly) {
+          const analysis = await runProvider('analyzePredicates', () => aiService.analyzePredicates(text!, currentProvider, analysisLanguage, targets))
+          return { statusCode: 200, headers, body: JSON.stringify(analysis) }
+        }
         if (imageBase64) {
           if (readingMode) {
             result = await runProvider('analyzeImageForReading', () => aiService.analyzeImageForReading(imageBase64, currentProvider, analysisLanguage))
