@@ -17,6 +17,7 @@ interface MokuroAnalysisPanelProps {
   selectedText: string | null
   language: AnalysisLanguage
   hideSelectedText?: boolean
+  showTranslation?: boolean
 }
 
 const UI_TEXT = {
@@ -65,7 +66,8 @@ export default function MokuroAnalysisPanel({
   isAnalyzing,
   selectedText,
   language,
-  hideSelectedText = false
+  hideSelectedText = false,
+  showTranslation = true
 }: MokuroAnalysisPanelProps) {
   const t = UI_TEXT[language]
   const selectedTextHeader = !hideSelectedText && selectedText ? (
@@ -135,7 +137,7 @@ export default function MokuroAnalysisPanel({
       animate={{ opacity: 1, y: 0 }}
       className="space-y-4"
     >
-      {(!hideSelectedText && selectedText) || analysisResult.translation ? (
+      {(!hideSelectedText && selectedText) || (showTranslation && analysisResult.translation) ? (
         <section className="rounded-2xl border border-white/10 bg-gray-950/40 p-3">
           {!hideSelectedText && selectedText && (
             <>
@@ -143,7 +145,7 @@ export default function MokuroAnalysisPanel({
               <p className="font-japanese text-base font-medium leading-relaxed text-white">{selectedText}</p>
             </>
           )}
-          {analysisResult.translation && (
+          {showTranslation && analysisResult.translation && (
             <div className={!hideSelectedText && selectedText ? 'mt-2 border-t border-white/10 pt-2' : ''}>
               <p className="mb-1 text-xs text-gray-500">{t.translation}</p>
               <p className="text-sm leading-relaxed text-gray-100">

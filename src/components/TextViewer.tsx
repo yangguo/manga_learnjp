@@ -1,6 +1,6 @@
 'use client'
 
-import { useState } from 'react'
+import { useRef, useState, useSyncExternalStore } from 'react'
 import { CheckCircle2, FileText, Search } from 'lucide-react'
 import MokuroAnalysisPanel from '@/components/MokuroAnalysisPanel'
 import { type AnalysisLanguage, type AnalysisResult, type SentenceAnalysis } from '@/lib/types'
@@ -8,19 +8,19 @@ import { type AnalysisLanguage, type AnalysisResult, type SentenceAnalysis } fro
 const UI_TEXT = {
   zh: {
     title: '文本分析结果',
-    subtitle: '点击左侧句子，右侧显示其翻译、词汇与语法。',
+    subtitle: '选择一句日文，查看词汇和语法。',
     sentences: '句子列表',
     noSentences: '没有识别到句子，建议检查输入文本后重新分析。',
     block: '句子',
-    chars: '字符'
+    show: '显示译文', hide: '收起译文', previous: '上一句', next: '下一句'
   },
   en: {
     title: 'Text Analysis',
-    subtitle: 'Click a sentence on the left to see its translation, vocabulary, and grammar on the right.',
+    subtitle: 'Select a sentence to explore its vocabulary and grammar.',
     sentences: 'Sentences',
     noSentences: 'No sentences detected. Check your input and try analyzing again.',
     block: 'Sentence',
-    chars: 'chars'
+    show: 'Show translation', hide: 'Hide translation', previous: 'Previous sentence', next: 'Next sentence'
   }
 } satisfies Record<AnalysisLanguage, Record<string, string>>
 
@@ -28,6 +28,15 @@ interface TextViewerProps {
   analysisResult: AnalysisResult
   language: AnalysisLanguage
 }
+
+const wideQuery = '(min-width: 1280px)' // Tailwind xl
+const subscribeLayout = (update: () => void) => {
+  const media = window.matchMedia(wideQuery)
+  media.addEventListener('change', update)
+  return () => media.removeEventListener('change', update)
+}
+const isWide = () => window.matchMedia(wideQuery).matches
+const preferenceKey = 'text-reader-show-translation'
 
 // Wrap a single SentenceAnalysis as an AnalysisResult so MokuroAnalysisPanel
 // (which expects an AnalysisResult and would otherwise flatten every sentence
@@ -48,12 +57,41 @@ const createSentenceAnalysisResult = (
 export default function TextViewer({ analysisResult, language }: TextViewerProps) {
   const t = UI_TEXT[language]
   const [selectedIndex, setSelectedIndex] = useState(0)
+  const wide = useSyncExternalStore(subscribeLayout, isWide, () => false)
+  const [showTranslation, setShowTranslation] = useState(() => {
+    try { return localStorage.getItem(preferenceKey) === 'true' } catch { return false }
+  })
+  const sentenceButtons = useRef(new Map<number, HTMLButtonElement>())
+  const navigate = (index: number) => {
+    setSelectedIndex(index)
+    requestAnimationFrame(() => {
+      const button = sentenceButtons.current.get(index)
+      button?.focus({ preventScroll: true })
+      button?.scrollIntoView({ block: wide ? 'nearest' : 'start' })
+    })
+  }
 
   const effectiveSelectedIndex = analysisResult.sentences.length === 0
     ? null
     : Math.min(selectedIndex, analysisResult.sentences.length - 1)
   const selectedSentence = effectiveSelectedIndex == null ? null : analysisResult.sentences[effectiveSelectedIndex] ?? null
   const selectedAnalysis = selectedSentence ? createSentenceAnalysisResult(selectedSentence, analysisResult) : null
+  const details = selectedSentence && selectedAnalysis && effectiveSelectedIndex !== null && (
+    <div className="space-y-3 rounded-xl border border-white/10 bg-gray-950/40 p-3">
+      {wide && <p lang="ja" className="whitespace-pre-wrap break-words font-japanese leading-relaxed text-white">{selectedSentence.sentence}</p>}
+      <div className="flex flex-wrap items-center gap-2 text-sm text-white">
+        <button type="button" className="rounded border border-white/20 p-2 disabled:opacity-40" disabled={effectiveSelectedIndex === 0} onClick={() => navigate(effectiveSelectedIndex - 1)}>{t.previous}</button>
+        <button type="button" className="rounded border border-white/20 p-2 disabled:opacity-40" disabled={effectiveSelectedIndex === analysisResult.sentences.length - 1} onClick={() => navigate(effectiveSelectedIndex + 1)}>{t.next}</button>
+        {selectedSentence.translation && (
+          <button type="button" aria-expanded={showTranslation} className="rounded p-2 text-cyan-300" onClick={() => {
+            setShowTranslation(!showTranslation)
+            try { localStorage.setItem(preferenceKey, String(!showTranslation)) } catch { /* Session preference still applies. */ }
+          }}>{showTranslation ? t.hide : t.show}</button>
+        )}
+      </div>
+      <MokuroAnalysisPanel analysisResult={selectedAnalysis} selectedText={selectedSentence.sentence} isAnalyzing={false} language={language} hideSelectedText showTranslation={showTranslation} />
+    </div>
+  )
 
   return (
     <div className="w-full max-w-7xl mx-auto space-y-4">
@@ -74,12 +112,17 @@ export default function TextViewer({ analysisResult, language }: TextViewerProps
               {analysisResult.sentences.length}
             </span>
           </div>
-          <div className="max-h-[60vh] space-y-2 overflow-auto pr-1">
+          <div className="space-y-2 xl:max-h-[60vh] xl:overflow-auto xl:pr-1">
             {analysisResult.sentences.length > 0 ? analysisResult.sentences.map((sentence, index) => {
               const selected = effectiveSelectedIndex === index
               return (
+                <div key={index}>
                 <button
-                  key={`sentence-list-${index}`}
+                  aria-current={selected || undefined}
+                  ref={button => {
+                    if (button) sentenceButtons.current.set(index, button)
+                    else sentenceButtons.current.delete(index)
+                  }}
                   type="button"
                   onClick={() => setSelectedIndex(index)}
                   className={`w-full rounded-lg border p-3 text-left transition-colors ${
@@ -92,15 +135,12 @@ export default function TextViewer({ analysisResult, language }: TextViewerProps
                     <span>{t.block} {index + 1}</span>
                     {selected && <CheckCircle2 size={12} className="text-emerald-300" />}
                   </div>
-                  <p className="line-clamp-3 font-japanese text-sm leading-relaxed text-gray-100">
+                  <p lang="ja" className={`whitespace-pre-wrap break-words font-japanese leading-relaxed text-gray-100 ${selected ? '' : 'line-clamp-3 text-sm'}`}>
                     {sentence.sentence}
                   </p>
-                  {sentence.translation && (
-                    <p className="mt-1 line-clamp-2 text-xs text-gray-400">
-                      {sentence.translation}
-                    </p>
-                  )}
                 </button>
+                {selected && !wide && details}
+                </div>
               )
             }) : (
               <p className="rounded-lg border border-white/10 bg-gray-950/40 p-3 text-sm text-gray-400">
@@ -110,17 +150,7 @@ export default function TextViewer({ analysisResult, language }: TextViewerProps
           </div>
         </section>
 
-        <aside className="min-w-0 xl:sticky xl:top-4 xl:self-start">
-          <div className="rounded-2xl border border-white/10 bg-white/5 p-4">
-            <MokuroAnalysisPanel
-              analysisResult={selectedAnalysis}
-              isAnalyzing={false}
-              selectedText={selectedSentence?.sentence ?? null}
-              language={language}
-              hideSelectedText
-            />
-          </div>
-        </aside>
+        {wide && details && <aside className="min-w-0 xl:sticky xl:top-4 xl:self-start">{details}</aside>}
       </div>
     </div>
   )
