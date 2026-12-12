@@ -1,6 +1,11 @@
 import { readPredicates, type Predicate } from './predicates'
 import { fetchWithTimeout, CLIENT_ANALYSIS_FETCH_TIMEOUT_MS } from './fetch-timeout'
-import type { AIProvider, AnalysisLanguage } from './types'
+import type { AIProvider, AnalysisLanguage, SentenceAnalysis } from './types'
+import { splitTextIntoSentences } from './text-batching'
+
+export function missingPredicateTargets(bubble: string, rows?: Pick<SentenceAnalysis, 'sentence' | 'predicates'>[]) {
+  return rows?.length ? rows.filter(row => row.predicates === undefined).map(row => row.sentence) : splitTextIntoSentences(bubble)
+}
 
 export const predicatePageName = (page: number) => `predicates-${String(page + 1).padStart(3, '0')}.json`
 type Entry = { bubble: string; sentences: Record<string, Predicate[]> }
@@ -26,7 +31,11 @@ export function createPredicatePages(storage: Storage) {
       }
       const key = `${provider}:${language}:${block}`
       const old = data[key]
-      const entries = new Map(Object.entries(old?.bubble === bubble ? old.sentences : {}))
+      const entries = new Map(Object.entries(old?.bubble === bubble ? old.sentences ?? {} : {}))
+      for (const target of targets) {
+        if (!entries.has(target)) continue
+        try { readPredicates(entries.get(target), target) } catch { entries.delete(target) }
+      }
       const missing = Array.from(new Set(targets)).filter(s => !entries.has(s))
       if (missing.length) {
         const response = await fetchWithTimeout('/api/analyze', {

@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
+    "check:mokuro": "tsx scripts/check-mokuro.ts",
     "dev": "next dev --webpack",
     "build": "next build --webpack",
     "start": "next start",

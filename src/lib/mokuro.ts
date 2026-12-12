@@ -1,6 +1,8 @@
+import { BUBBLE_ANALYSIS_VERSION } from './types'
 import type { AIProvider, AnalysisLanguage, AnalysisResult, MokuroAnalysisCacheFile, MokuroBlock, MokuroFile, MokuroPage } from './types'
 import { GRAMMAR_JLPT_DATASET_VERSION, JLPT_DATASET_VERSION } from './jlpt-levels'
 import { isPersistableAnalysis } from './jlpt-calibration'
+import { readPredicates } from './predicates'
 
 export interface MokuroImageCandidate {
   name: string
@@ -175,11 +177,15 @@ export const planMokuroDirectoryImport = <T extends MokuroImageCandidate>(
     throw new Error('No .mokuro file found in the selected directory')
   }
 
-  const sortedMokuroFiles = [...mokuroFiles].sort((a, b) => {
-    const aPath = a.webkitRelativePath ?? a.name
-    const bPath = b.webkitRelativePath ?? b.name
-    return aPath.localeCompare(bPath)
-  })
+  if (mokuroFiles.length > 1) throw new Error('检测到多本漫画，请选择单本目录 / Select one book folder')
+
+  const imageFiles = files.filter(file => isImageFileName(file.name))
+  const unique = new Set<string>()
+  for (const file of imageFiles) {
+    const name = basename(file.name)
+    if (unique.has(name)) throw new Error('发现同名图片，请选择单本目录 / Duplicate page image: ' + name)
+    unique.add(name)
+  }
 
   const isPageCacheFile = (file: T): boolean => {
     const path = (file.webkitRelativePath ?? file.name).replace(/\\/g, '/')
@@ -187,8 +193,8 @@ export const planMokuroDirectoryImport = <T extends MokuroImageCandidate>(
   }
 
   return {
-    mokuroFile: sortedMokuroFiles[0],
-    imageFiles: files.filter(file => isImageFileName(file.name)),
+    mokuroFile: mokuroFiles[0],
+    imageFiles,
     cachePageFiles: files.filter(isPageCacheFile),
     legacyCacheFile: files.find(file => file.name === MOKURO_ANALYSIS_CACHE_FILENAME) ?? null
   }
@@ -214,6 +220,14 @@ const isAnalysisResult = (value: unknown): value is AnalysisResult => {
   )
 }
 
+function readCachedAnalysis(value: AnalysisResult) {
+  for (const row of value.sentences) {
+    if (row?.predicates === undefined) continue
+    try { readPredicates(row.predicates, row.sentence) } catch { delete row.predicates }
+  }
+  return value
+}
+
 export const parseMokuroAnalysisCacheContent = (content: string): MokuroAnalysisCacheFile => {
   let parsed: unknown
 
@@ -230,7 +244,7 @@ export const parseMokuroAnalysisCacheContent = (content: string): MokuroAnalysis
   const analyses: Record<string, AnalysisResult> = {}
   Object.entries(parsed.analyses).forEach(([key, value]) => {
     if (isAnalysisResult(value)) {
-      analyses[key] = value
+      analyses[key] = readCachedAnalysis(value)
     }
   })
 
@@ -311,6 +325,8 @@ export const serializeMokuroPageAnalysisCache = (
 }
 
 export interface ParsedMokuroPageAnalysisCache {
+  invalidCount: number
+  savedAt: string
   version: 1 | 2 | 3
   jlptDatasetVersion?: string
   grammarDatasetVersion?: string
@@ -333,7 +349,7 @@ export const parseMokuroPageAnalysisCacheContent = (content: string): ParsedMoku
   const analyses: Record<string, AnalysisResult> = {}
   Object.entries(parsed.analyses).forEach(([key, value]) => {
     if (isAnalysisResult(value)) {
-      analyses[key] = value
+      analyses[key] = readCachedAnalysis(value)
     }
   })
 
@@ -341,6 +357,8 @@ export const parseMokuroPageAnalysisCacheContent = (content: string): ParsedMoku
     version: parsed.version,
     jlptDatasetVersion: typeof parsed.jlptDatasetVersion === 'string' ? parsed.jlptDatasetVersion : undefined,
     grammarDatasetVersion: typeof parsed.grammarDatasetVersion === 'string' ? parsed.grammarDatasetVersion : undefined,
+    invalidCount: Object.keys(parsed.analyses).length - Object.keys(analyses).length,
+    savedAt: typeof parsed.savedAt === 'string' ? parsed.savedAt : '',
     pageIndex: isFiniteNumber(parsed.pageIndex) ? parsed.pageIndex : -1,
     analyses
   }
@@ -422,3 +440,51 @@ export const shouldStopMokuroRangeAfterPageAnalysis = ({
 }: MokuroRangeContinuationState): boolean => {
   return cancelled
 }
+
+const textCharacter = new RegExp('[\\p{L}\\p{N}]', 'u')
+export const hasDialogue = (text: string) => textCharacter.test(text)
+
+export function nearbyText(page: MokuroPage | undefined, index: number) {
+  if (!page) return []
+  const start = Math.max(0, index - 3)
+  return page.blocks.slice(start, index + 4).flatMap((block, offset) =>
+    start + offset === index ? [] : [getMokuroBlockText(block).slice(0, 180)]
+  ).filter(Boolean)
+}
+
+export function matchesBubble(text: string, result: Pick<AnalysisResult, 'extractedText' | 'sentences'>) {
+  const compact = (s: string) => s.replace(/\s/g, '')
+  return !!text && compact(result.extractedText) === compact(text) &&
+    result.sentences.length > 0 && result.sentences.every(row =>
+      typeof row?.sentence === 'string' && row.sentence.trim() &&
+      typeof row.translation === 'string' && row.translation.trim() &&
+      Array.isArray(row.words) && row.words.every(w => typeof w?.word === 'string' && typeof w.meaning === 'string' && typeof w.reading === 'string' && typeof w.partOfSpeech === 'string') &&
+      Array.isArray(row.grammar) && row.grammar.every(g => typeof g?.pattern === 'string' && typeof g.explanation === 'string')
+    ) && compact(result.sentences.map(row => row.sentence).join('')) === compact(text)
+}
+
+export function queuePageWrites() {
+  const pending = new Map<number, Promise<void>>()
+  return (page: number, write: () => Promise<void>) => {
+    const task = (pending.get(page) ?? Promise.resolve()).catch(() => {}).then(write)
+    pending.set(page, task)
+    return task.finally(() => {
+      if (pending.get(page) === task) pending.delete(page)
+    })
+  }
+}
+
+export function pageSnapshot(page: number, cache: Record<string, AnalysisResult>, language: AnalysisLanguage = 'zh') {
+  const entries = filterAnalysesByPageIndex(cache, page)
+  if (!Object.keys(entries).length || Object.values(entries).some(entry => !isPersistableAnalysis(entry))) {
+    throw new Error(language === 'zh' ? '本页数据或词典未就绪，未保存' : 'Page or dictionary unavailable; not saved')
+  }
+  return entries
+}
+
+export function shouldAnalyze(entry: Pick<AnalysisResult, 'analysisVersion'> | undefined, mode: 'missing' | 'older') {
+  if (mode === 'missing') return !entry
+  return !!entry && (entry.analysisVersion ?? 1) < BUBBLE_ANALYSIS_VERSION
+}
+
+export const firstDialogue = (choices: string[]) => Math.max(0, choices.findIndex(hasDialogue))

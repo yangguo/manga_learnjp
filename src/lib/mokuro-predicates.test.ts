@@ -1,7 +1,30 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { createPredicatePages } from './mokuro-predicates'
+import { createPredicatePages, missingPredicateTargets } from './mokuro-predicates'
+
+it('never backfills embedded results, even for a sentence with no explicit predicate', () => {
+  expect(missingPredicateTargets('え？見た。', [
+    { sentence: 'え？', predicates: [] }, { sentence: '見た。' }
+  ])).toEqual(['見た。'])
+  expect(missingPredicateTargets('え？', [{ sentence: 'え？', predicates: [] }])).toEqual([])
+})
 
 afterEach(() => vi.unstubAllGlobals())
+
+it('replaces an invalid cached predicate without reanalyzing valid neighboring rows', async () => {
+  const bubble = 'え？見た。'
+  const storage = {
+    read: async () => JSON.stringify({ 'openai:zh:1': { bubble, sentences: { 'え？': [], '見た。': [{ surface: '違う' }] } } }),
+    write: vi.fn(async () => {})
+  }
+  const fetcher = vi.fn(async (_url: string, init: RequestInit) => {
+    expect(JSON.parse(String(init.body)).targets).toEqual(['見た。'])
+    return Response.json({ rows: [[]] })
+  })
+  vi.stubGlobal('fetch', fetcher)
+  const result = await createPredicatePages(storage).fill(0, 1, bubble, ['え？', '見た。'], 'openai', 'zh')
+  expect(result.rows).toEqual([[], []])
+  expect(fetcher).toHaveBeenCalledOnce()
+})
 
 it('reopens a saved page, requests only missing sentences with full context, and caches empty answers', async () => {
   const files = new Map<number, string>()

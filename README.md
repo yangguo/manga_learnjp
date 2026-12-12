@@ -9,7 +9,7 @@ A Next.js application for learning Japanese from manga pages, PDF-derived Mokuro
 - **Mokuro Reader**: Load a Mokuro output directory directly in the browser, including the `.mokuro` file and page images.
 - **Clean Mokuro overlays**: OCR text is not rendered over the image. Clickable boxes stay on the page image and analysis appears in the side panel.
 - **Batch page analysis**: Analyze every text block on the current Mokuro page in one action.
-- **Persistent Mokuro cache**: Saves analysis to `mokuro-analysis-cache.json` in the selected directory when browser write access is available, with a localStorage fallback.
+- **Persistent Mokuro cache**: Saves analysis by page in `mokuro-analysis-cache/` when the selected directory is writable, with a localStorage fallback.
 - **Chinese and English explanations**: Mokuro analysis supports both languages and defaults to Chinese.
 - **N5/basic filtering**: Basic JLPT N5 vocabulary and grammar are omitted from learner-facing analysis by default.
 - **OpenAI-compatible providers**: Use OpenAI directly or any OpenAI-format endpoint such as Ollama, LM Studio, vLLM, or hosted compatible APIs.
@@ -45,10 +45,14 @@ The reader will:
 
 - Match Mokuro pages to local images.
 - Display clickable OCR boxes without drawing the OCR text over the image.
-- Analyze clicked text blocks on demand.
-- Reuse cached analysis when the same block has already been analyzed.
-- Batch analyze all text blocks on the current page.
-- Save results to `mokuro-analysis-cache.json` when possible.
+- Analyze each new bubble in one request, including translation, vocabulary, grammar and inflected predicates for each sentence.
+- Select a sentence and show its notes. Tap a colored word or underlined construction to jump to its explanation.
+- Reuse cached analysis. Opening notes for a legacy sentence fills only missing predicate details, using the whole bubble for context.
+- Batch analysis skips punctuation-only boxes. Predicate-only batches supplement existing translations only. Full analysis sends the target and up to three nearby OCR blocks on either side from the same page; only the target is translated.
+- In More, set the page range and choose **Refresh older notes** to preview and confirm the number of previous analysis revisions to replace. Unversioned results count as v1; missing entries are handled by normal batches. Changing model alone does not invalidate a revision. New bubble analyses record the revision and model separately from the page file version.
+- Choose a single book directory. Import checks the OCR text against the saved sentences and lists rejected entries under More. Run a normal page batch to fill gaps. Import does not rewrite the original files.
+- Run `npm run check:mokuro -- /path/to/book` for a read-only check of page JSON files. It counts a text block as covered if any language/provider has a structurally valid matching analysis. Nonzero exit indicates rejected entries, read errors or missing text blocks. It does not check browser storage or translation accuracy.
+- Store new results in `mokuro-analysis-cache/page-*.json`. Legacy predicate supplements use `predicates-*.json`; older single-file caches remain readable.
 
 ## PDF to Mokuro Conversion
 

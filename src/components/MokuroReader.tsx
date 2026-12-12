@@ -20,19 +20,18 @@ import {
 import toast from 'react-hot-toast'
 import { createPortal } from 'react-dom'
 import { useTranslationPreference, useWideReader } from './reader-preferences'
-import PredicateDetails from './PredicateDetails'
 import type { Predicate } from '@/lib/predicates'
 import { splitTextIntoSentences } from '@/lib/text-batching'
-import { createPredicatePages, predicatePageName } from '@/lib/mokuro-predicates'
+import { getHighlightStyles, getSentenceHighlights } from '@/lib/sentence-highlights'
+import { createPredicatePages, missingPredicateTargets, predicatePageName } from '@/lib/mokuro-predicates'
 import MokuroAnalysisPanel from '@/components/MokuroAnalysisPanel'
 import { useMokuroKeyboardNav } from '@/components/useMokuroKeyboardNav'
 import { useSpeech } from '@/components/useSpeech'
 import { runWithBatchAwake } from '@/lib/batch-awake'
 import { analyzeText } from '@/lib/client-api'
-import { calibrateAnalysisRecord, isPersistableAnalysis } from '@/lib/jlpt-calibration'
+import { calibrateAnalysisRecord } from '@/lib/jlpt-calibration'
 import { getJLPTDictionary } from '@/lib/jlpt-dictionary'
 import { getJLPTGrammarDictionary } from '@/lib/jlpt-grammar-dictionary'
-import { GRAMMAR_JLPT_DATASET_VERSION, JLPT_DATASET_VERSION } from '@/lib/jlpt-levels'
 import { isSpeechCancellation, shouldRemoveVoice } from '@/lib/speech'
 import {
   createMokuroProgressKey,
@@ -42,7 +41,13 @@ import {
 import { runConcurrentTasks } from '@/lib/concurrency'
 import {
   MOKURO_ANALYSIS_CACHE_DIRNAME,
-  MOKURO_ANALYSIS_CACHE_FILENAME,
+  nearbyText,
+  shouldAnalyze,
+  hasDialogue,
+  firstDialogue,
+  matchesBubble,
+  queuePageWrites,
+  pageSnapshot,
   clampPageRange,
   createMokuroAnalysisCacheKey,
   createMokuroImageLookup,
@@ -51,13 +56,11 @@ import {
   getMokuroPageAnalysisConcurrency,
   getPageCacheFilename,
   getMokuroBlockText,
-  groupAnalysesByPageIndex,
   isMokuroPageAnalysisComplete,
   parseMokuroAnalysisCacheContent,
   parseMokuroFileContent,
   parseMokuroPageAnalysisCacheContent,
   planMokuroDirectoryImport,
-  serializeMokuroAnalysisCache,
   serializeMokuroPageAnalysisCache,
   shouldStopMokuroRangeAfterPageAnalysis,
   type MokuroImageCandidate
@@ -331,6 +334,51 @@ const collectDirectoryFiles = async (
   return files
 }
 
+function HighlightedSentence({ parts, styles, zh, jump }: {
+  parts: ReturnType<typeof getSentenceHighlights>
+  styles: ReturnType<typeof getHighlightStyles>
+  zh: boolean
+  jump: (kind: 'word' | 'grammar', label: string) => void
+}) {
+  const [chooser, setChooser] = useState<number | null>(null)
+  return <span className="relative block" onBlur={event => {
+    if (!event.currentTarget.contains(event.relatedTarget)) setChooser(null)
+  }}>
+    {parts.map(({ text, word, grammar }, i) => {
+      if (!word && !grammar) return text
+      const both = word && grammar
+      const wordStyle = word && styles.words.get(word)
+      const grammarStyle = grammar && styles.grammar.get(grammar)
+      const wordLabel = (zh ? '词汇：' : 'Word: ') + word
+      const grammarLabel = (zh ? '语法：' : 'Grammar: ') + grammar
+      return <span key={i}>
+        <button type="button" data-word-highlight={word} data-grammar-highlight={grammar}
+          aria-expanded={both ? chooser === i : undefined}
+          title={both ? wordLabel + ' / ' + grammarLabel : word ? wordLabel : grammarLabel}
+          className={['select-text text-left hover:bg-white/20 focus-visible:outline', wordStyle, grammarStyle].filter(Boolean).join(' ')}
+          onClick={event => {
+            if (both) {
+              event.currentTarget.focus({ preventScroll: true })
+              setChooser(chooser === i ? null : i)
+            } else if (word) jump('word', word)
+            else if (grammar) jump('grammar', grammar)
+          }}>{text}</button>
+        {chooser === i && word && grammar && (
+          <span className="absolute inset-x-0 z-10 mt-8 flex flex-wrap gap-1 rounded-lg border border-white/20 bg-gray-900 p-1 text-sm text-white shadow-lg"
+            onMouseDown={event => event.preventDefault()}>
+            <button type="button" className="p-2" onClick={() => jump('word', word)}>
+              {zh ? '词汇：' : 'Word: '}<span className={wordStyle}>{word}</span>
+            </button>
+            <button type="button" className="p-2" onClick={() => jump('grammar', grammar)}>
+              {zh ? '语法：' : 'Grammar: '}<span className={grammarStyle}>{grammar}</span>
+            </button>
+          </span>
+        )}
+      </span>
+    })}
+  </span>
+}
+
 interface ReaderActions {
   onBookOpen: (open: boolean) => void
   onOpenWordBank: () => void
@@ -354,9 +402,9 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
     if (!wide && !sheetOpen) sheetOrigin.current = window.scrollY
     setSheetOpen(true)
   }
-  const [sentenceIndex, setSentenceIndex] = useState(0)
+  const [sentenceIndex, setSentenceIndex] = useState<number | null>(null)
   const [showTranslation, toggleTranslation] = useTranslationPreference()
-  const [predicateCache] = useState(() => new Map<string, Predicate[]>())
+  const [supplement, setSupplement] = useState<{ key: string; predicates?: Predicate[]; failed?: boolean } | null>(null)
   const predicatePages = useRef<ReturnType<typeof createPredicatePages> | null>(null)
   const [analysisLanguage, setAnalysisLanguage] = useState<AnalysisLanguage>('zh')
   const [pendingKey, setPendingKey] = useState<string | null>(null)
@@ -369,6 +417,9 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
   const [cacheStatus, setCacheStatus] = useState<string>(UI_TEXT.zh.noCache)
   const [error, setError] = useState<string | null>(null)
   const directoryInputRef = useRef<HTMLInputElement | null>(null)
+  const bookVersion = useRef(0)
+  const [queueWrite] = useState(queuePageWrites)
+  const [quality, setQuality] = useState({ rejected: 0, errors: 0, pages: '' })
   const directoryHandleRef = useRef<BrowserFileSystemDirectoryHandle | null>(null)
   const cancelBatchRef = useRef(false)
   const speechHintShownRef = useRef(false)
@@ -429,12 +480,6 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
 
   const imageLookup = useMemo(() => createMokuroImageLookup(imageFiles), [imageFiles])
 
-  // Keep a ref in sync with analysisCache so async handlers can read the latest
-  // cache without capturing a stale closure, and update it immediately when they
-  // compute a new cache so concurrent analyses don't overwrite each other.
-  useEffect(() => {
-    analysisCacheRef.current = analysisCache
-  }, [analysisCache])
   const currentPage = mokuroFile?.pages[currentPageIndex] ?? null
   const currentImage = currentPage ? findMokuroPageImageFile(currentPage, imageLookup) : null
   const pageCount = mokuroFile?.pages.length ?? 0
@@ -496,6 +541,21 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
     })
   }, [analysisLanguage, selectedProvider])
 
+  const refreshRange = useMemo(() => {
+    const from = Number(batchRangeFrom)
+    const to = Number(batchRangeTo)
+    if (!moreOpen || isBatchAnalyzing || !mokuroFile || !Number.isInteger(from) || !Number.isInteger(to) || from < 1 || to < from || to > mokuroFile.pages.length) return null
+    let count = 0
+    for (let pageIndex = from - 1; pageIndex < to; pageIndex++) {
+      mokuroFile.pages[pageIndex].blocks.forEach((block, blockIndex) => {
+        const text = getMokuroBlockText(block)
+        const key = getCacheKey({ pageIndex, blockIndex, text })
+        if (hasDialogue(text) && shouldAnalyze(analysisCache[key], 'older')) count++
+      })
+    }
+    return { from, to, count }
+  }, [analysisCache, batchRangeFrom, batchRangeTo, getCacheKey, isBatchAnalyzing, mokuroFile, moreOpen])
+
   const handleWakeLockError = useCallback((wakeLockError: unknown) => {
     console.warn(
       'Mokuro batch wake lock unavailable:',
@@ -513,39 +573,37 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
   const persistPageCache = useCallback(async (
     pageIndex: number,
     nextCache: Record<string, AnalysisResult>,
-    sourceMokuroFile = mokuroFile,
-    sourceMokuroName = mokuroName
+    sourceMokuroFile = mokuroFile
   ) => {
-    if (Object.values(nextCache).some(result => !isPersistableAnalysis(result))) {
-      return
-    }
+    const pageAnalyses = pageSnapshot(pageIndex, nextCache, analysisLanguage)
+    const directory = directoryHandleRef.current
+    const version = bookVersion.current
+    const content = serializeMokuroPageAnalysisCache(pageIndex, pageAnalyses)
 
-    const fallbackContent = () => serializeMokuroAnalysisCache(nextCache, {
-      title: sourceMokuroFile?.title ?? sourceMokuroName ?? undefined,
-      pageCount: sourceMokuroFile?.pages.length
-    })
-
-    try {
-      if (directoryHandleRef.current && sourceMokuroFile) {
-        const cacheDir = await directoryHandleRef.current.getDirectoryHandle(MOKURO_ANALYSIS_CACHE_DIRNAME, { create: true })
-        const filename = getPageCacheFilename(pageIndex, sourceMokuroFile.pages.length)
-        const fileHandle = await cacheDir.getFileHandle(filename, { create: true })
-        const pageAnalyses = filterAnalysesByPageIndex(nextCache, pageIndex)
-        const writable = await fileHandle.createWritable()
-        await writable.write(serializeMokuroPageAnalysisCache(pageIndex, pageAnalyses))
-        await writable.close()
-        setCacheStatus(UI_TEXT[analysisLanguage].savedDirectory)
-        return
+    await queueWrite(pageIndex, async () => {
+      const key = `${mokuroProgressKey}:analysis:${pageIndex}`
+      if (directory && sourceMokuroFile) {
+        try {
+          const dir = await directory.getDirectoryHandle(MOKURO_ANALYSIS_CACHE_DIRNAME, { create: true })
+          const file = await dir.getFileHandle(getPageCacheFilename(pageIndex, sourceMokuroFile.pages.length), { create: true })
+          const writable = await file.createWritable()
+          await writable.write(content)
+          await writable.close()
+          try { localStorage.removeItem(key) } catch { /* Directory save succeeded. */ }
+          if (version === bookVersion.current) setCacheStatus(UI_TEXT[analysisLanguage].savedDirectory)
+          return
+        } catch (error) {
+          console.warn('Directory save failed', error)
+        }
       }
-
-      window.localStorage.setItem(getBrowserCacheKey(sourceMokuroName), fallbackContent())
-      setCacheStatus(UI_TEXT[analysisLanguage].savedBrowser)
-    } catch (saveError) {
-      console.error('Failed to persist Mokuro page analysis cache:', saveError)
-      window.localStorage.setItem(getBrowserCacheKey(sourceMokuroName), fallbackContent())
-      setCacheStatus(UI_TEXT[analysisLanguage].savedBrowser)
-    }
-  }, [analysisLanguage, mokuroFile, mokuroName])
+      try {
+        localStorage.setItem(key, content)
+      } catch {
+        throw new Error(analysisLanguage === 'zh' ? '保存失败，请检查目录权限和浏览器空间' : 'Save failed: check permissions and browser storage')
+      }
+      if (version === bookVersion.current) setCacheStatus(UI_TEXT[analysisLanguage].savedBrowser)
+    })
+  }, [analysisLanguage, mokuroFile, mokuroProgressKey, queueWrite])
 
   const selectedKey = selectedBlock ? getCacheKey(selectedBlock) : null
   const activeAnalysis = selectedKey ? analysisCache[selectedKey] : null
@@ -561,24 +619,37 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
   const importDirectoryFiles = async (
     files: MokuroImportedFile[],
     selectedDirectoryName: string,
-    storageMode: CacheStorageMode
+    storageMode: CacheStorageMode,
+    bookDirectory: BrowserFileSystemDirectoryHandle | null = null
   ) => {
     const plan = planMokuroDirectoryImport(files)
+    if (batchAbortControllerRef.current) throw new Error('请先结束批处理 / Finish batch first')
     const parsedMokuro = parseMokuroFileContent(await plan.mokuroFile.file.text())
     const loadedImages = plan.imageFiles
       .filter(importedFile => isImageFile(importedFile.file))
       .map(createImageWithUrl)
     let loadedCache: Record<string, AnalysisResult> = {}
-    let needsCacheMigration = false
+    let errors = 0
+    let rejected = 0
+    const affected = new Set<number>()
+    const timestamps = new Map<number, number>()
 
     for (const cachePageFile of plan.cachePageFiles) {
       try {
         const parsed = parseMokuroPageAnalysisCacheContent(await cachePageFile.file.text())
-        needsCacheMigration ||= parsed.version !== 3
-          || parsed.jlptDatasetVersion !== JLPT_DATASET_VERSION
-          || parsed.grammarDatasetVersion !== GRAMMAR_JLPT_DATASET_VERSION
-        loadedCache = { ...loadedCache, ...parsed.analyses }
+        if (!parsedMokuro.pages[parsed.pageIndex] || Number(cachePageFile.name.slice(5,-5)) !== parsed.pageIndex + 1) {
+          throw new Error('Page index mismatch')
+        }
+        timestamps.set(parsed.pageIndex, Date.parse(parsed.savedAt) || 0)
+        const entries = filterAnalysesByPageIndex(parsed.analyses, parsed.pageIndex)
+        const invalid = parsed.invalidCount + Object.keys(parsed.analyses).length - Object.keys(entries).length
+        if (invalid) {
+          rejected += invalid
+          affected.add(parsed.pageIndex + 1)
+        }
+        Object.assign(loadedCache, entries)
       } catch (cacheError) {
+        errors++
         console.warn('Failed to parse Mokuro page analysis cache:', cacheError)
       }
     }
@@ -586,11 +657,9 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
     if (plan.legacyCacheFile) {
       try {
         const legacy = parseMokuroAnalysisCacheContent(await plan.legacyCacheFile.file.text())
-        needsCacheMigration ||= legacy.version !== 3
-          || legacy.jlptDatasetVersion !== JLPT_DATASET_VERSION
-          || legacy.grammarDatasetVersion !== GRAMMAR_JLPT_DATASET_VERSION
         loadedCache = { ...legacy.analyses, ...loadedCache }
       } catch (cacheError) {
+        errors++
         console.warn('Failed to parse legacy Mokuro analysis cache:', cacheError)
       }
     } else if (storageMode === 'browser') {
@@ -598,43 +667,88 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
       if (browserCache) {
         try {
           const browser = parseMokuroAnalysisCacheContent(browserCache)
-          needsCacheMigration ||= browser.version !== 3
-            || browser.jlptDatasetVersion !== JLPT_DATASET_VERSION
-            || browser.grammarDatasetVersion !== GRAMMAR_JLPT_DATASET_VERSION
           loadedCache = { ...browser.analyses, ...loadedCache }
         } catch (cacheError) {
+          errors++
           console.warn('Failed to parse browser Mokuro analysis cache:', cacheError)
         }
       }
     }
-
-    const [loadResult, grammarLoadResult] = await Promise.all([
-      getJLPTDictionary(),
-      getJLPTGrammarDictionary()
-    ])
-    loadedCache = calibrateAnalysisRecord(loadedCache, loadResult, grammarLoadResult)
 
     const progressKey = createMokuroProgressKey({
       mokuro: parsedMokuro,
       mokuroName: plan.mokuroFile.name,
       directoryName: selectedDirectoryName
     })
-    const bookDirectory = directoryHandleRef.current
+    for (const [key, value] of Object.entries(loadedCache)) {
+      const [, , page, index] = key.split(':')
+      const block = parsedMokuro.pages[Number(page)]?.blocks[Number(index)]
+      if (!block || !matchesBubble(getMokuroBlockText(block), value)) {
+        delete loadedCache[key]
+        rejected++
+        if (block) affected.add(Number(page) + 1)
+      }
+    }
+    for (let pageIndex = 0; pageIndex < parsedMokuro.pages.length; pageIndex++) {
+      const page = parsedMokuro.pages[pageIndex]
+      try {
+        const local = window.localStorage.getItem(`${progressKey}:analysis:${pageIndex}`)
+        if (!local) continue
+        const parsed = parseMokuroPageAnalysisCacheContent(local)
+        if (parsed.pageIndex !== pageIndex) throw new Error('Wrong browser page')
+        rejected += parsed.invalidCount
+        for (const [key, value] of Object.entries(filterAnalysesByPageIndex(parsed.analyses, pageIndex))) {
+          const block = page.blocks[Number(key.split(':')[3])]
+          if (!block || !matchesBubble(getMokuroBlockText(block), value)) {
+            rejected++
+            affected.add(pageIndex + 1)
+          } else if (!loadedCache[key] || Date.parse(parsed.savedAt) > (timestamps.get(pageIndex) ?? 0)) {
+            loadedCache[key] = value
+          }
+        }
+      } catch (cacheError) {
+        errors++
+        console.warn('Failed to read browser page analysis:', cacheError)
+      }
+    }
+    const [loadResult, grammarLoadResult] = await Promise.all([
+      getJLPTDictionary(),
+      getJLPTGrammarDictionary()
+    ])
+    loadedCache = calibrateAnalysisRecord(loadedCache, loadResult, grammarLoadResult)
+    if (batchAbortControllerRef.current) {
+      loadedImages.forEach(image => URL.revokeObjectURL(image.url))
+      throw new Error('请先结束批处理 / Finish batch first')
+    }
+    bookVersion.current++
+    directoryHandleRef.current = bookDirectory
+    setPendingKey(null)
+    setQuality({ rejected, errors, pages: Array.from(affected).sort((a,b) => a-b).join(', ') })
     const importedPages = new Map(files.filter(f => /(?:^|\/)mokuro-analysis-cache\/predicates-\d+\.json$/.test(f.webkitRelativePath ?? '')).map(f => [f.name, f.file]))
     const localKey = (page: number) => `${progressKey}:${predicatePageName(page)}`
-    predicateCache.clear()
+    setSupplement(null)
     predicatePages.current = createPredicatePages({
       read: async page => {
         const file = importedPages.get(predicatePageName(page))
-        return (!bookDirectory && localStorage.getItem(localKey(page))) || (file ? await file.text() : null)
+        let local: string | null = null
+        try { local = localStorage.getItem(localKey(page)) } catch { /* Read the directory instead. */ }
+        return local || (file ? await file.text() : null)
       },
       write: async (page, content) => {
-        if (!bookDirectory) { localStorage.setItem(localKey(page), content); return }
-        const dir = await bookDirectory.getDirectoryHandle(MOKURO_ANALYSIS_CACHE_DIRNAME, { create: true })
-        const file = await dir.getFileHandle(predicatePageName(page), { create: true })
-        const writer = await file.createWritable()
-        await writer.write(content)
-        await writer.close()
+        if (bookDirectory) {
+          try {
+            const dir = await bookDirectory.getDirectoryHandle(MOKURO_ANALYSIS_CACHE_DIRNAME, { create: true })
+            const file = await dir.getFileHandle(predicatePageName(page), { create: true })
+            const writer = await file.createWritable()
+            await writer.write(content)
+            await writer.close()
+            try { localStorage.removeItem(localKey(page)) } catch { /* Already saved on disk. */ }
+            return
+          } catch (error) {
+            console.warn('Could not save predicates to directory', error)
+          }
+        }
+        localStorage.setItem(localKey(page), content)
       }
     })
     let restoredProgress = { pageIndex: 0, selectedBlockIndex: null as number | null }
@@ -648,24 +762,7 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
       : parsedMokuro.pages[restoredProgress.pageIndex]?.blocks[restoredProgress.selectedBlockIndex]
     const restoredText = restoredBlock ? getMokuroBlockText(restoredBlock) : ''
 
-    // Migrate the legacy single file into per-page files only after a reliable calibration.
-    if (directoryHandleRef.current && parsedMokuro && plan.legacyCacheFile && loadResult.status === 'ready' && grammarLoadResult.status === 'ready' && (needsCacheMigration || Object.keys(loadedCache).length > 0)) {
-      try {
-        const cacheDir = await directoryHandleRef.current.getDirectoryHandle(MOKURO_ANALYSIS_CACHE_DIRNAME, { create: true })
-        const groups = groupAnalysesByPageIndex(loadedCache)
-        for (const [pageIndex, pageAnalyses] of Array.from(groups.entries())) {
-          const filename = getPageCacheFilename(pageIndex, parsedMokuro.pages.length)
-          const fileHandle = await cacheDir.getFileHandle(filename, { create: true })
-          const writable = await fileHandle.createWritable()
-          await writable.write(serializeMokuroPageAnalysisCache(pageIndex, pageAnalyses))
-          await writable.close()
-        }
-        await directoryHandleRef.current.removeEntry(MOKURO_ANALYSIS_CACHE_FILENAME)
-      } catch (migrationError) {
-        console.warn('Failed to migrate legacy Mokuro analysis cache:', migrationError)
-      }
-    }
-
+    // Keep the original legacy file as a backup. New page files supersede it.
     setMokuroFile(parsedMokuro)
     onBookOpen(true)
     setMoreOpen(false)
@@ -684,7 +781,7 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
     analysisCacheRef.current = loadedCache
     setAnalysisCache(loadedCache)
     setSheetOpen(false)
-    setSentenceIndex(0)
+    setSentenceIndex(null)
     setBatchProgress(null)
     setBatchFailures([])
     setBatchRangeFrom('1')
@@ -699,7 +796,6 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
     const pickerWindow = window as WindowWithDirectoryPicker
 
     if (!pickerWindow.showDirectoryPicker) {
-      directoryHandleRef.current = null
       setCacheStorageMode('browser')
       toast(UI_TEXT[analysisLanguage].unsupportedWrite)
       directoryInputRef.current?.click()
@@ -708,9 +804,8 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
 
     try {
       const directoryHandle = await pickerWindow.showDirectoryPicker({ mode: 'readwrite' })
-      directoryHandleRef.current = directoryHandle
       const files = await collectDirectoryFiles(directoryHandle)
-      await importDirectoryFiles(files, directoryHandle.name, 'directory')
+      await importDirectoryFiles(files, directoryHandle.name, 'directory', directoryHandle)
     } catch (directoryError) {
       if (directoryError instanceof DOMException && directoryError.name === 'AbortError') {
         return
@@ -729,7 +824,6 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
     if (files.length === 0) return
 
     try {
-      directoryHandleRef.current = null
       setCacheStorageMode('browser')
       await importDirectoryFiles(files, files[0].webkitRelativePath?.split('/')[0] ?? 'Mokuro folder', 'browser')
       toast(UI_TEXT[analysisLanguage].unsupportedWrite)
@@ -758,7 +852,7 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
     const cacheKey = getCacheKey(selection)
     const cached = analysisCache[cacheKey]
 
-    if (selectedKey !== cacheKey) setSentenceIndex(0)
+    if (selectedKey !== cacheKey) setSentenceIndex(null)
     openSheet()
     setSelectedBlock(selection)
     setError(null)
@@ -768,17 +862,22 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
     // speech but has no Japanese voice, hint once that a voice pack is needed.
     speakSelection(selection.text)
 
+    if (!force && !hasDialogue(selection.text)) return
     if (cached && !force) {
       return
     }
 
+    const version = bookVersion.current
     setPendingKey(cacheKey)
 
     try {
       const result = await analyzeText(selection.text, {
+        mokuroBubble: true,
+        neighbors: nearbyText(mokuroFile?.pages[selection.pageIndex], selection.blockIndex),
         provider: selectedProvider,
         language: analysisLanguage
       })
+      if (version !== bookVersion.current) return
       const nextCache = {
         ...analysisCacheRef.current,
         [cacheKey]: result
@@ -786,13 +885,15 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
       analysisCacheRef.current = nextCache
       setAnalysisCache(nextCache)
       await persistPageCache(selection.pageIndex, nextCache)
+      if (version !== bookVersion.current) return
       toast.success(analysisLanguage === 'zh' ? '已完成分析' : 'Analysis complete')
     } catch (analysisError) {
+      if (version !== bookVersion.current) return
       const message = analysisError instanceof Error ? analysisError.message : 'Failed to analyze selected text'
       setError(message)
       toast.error(message)
     } finally {
-      setPendingKey(key => key === cacheKey ? null : key)
+      if (version === bookVersion.current) setPendingKey(key => key === cacheKey ? null : key)
     }
   }
 
@@ -800,11 +901,13 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
     pageIndex,
     blocks,
     progressPageNumber,
+    refresh = false,
     progressTotalPages,
     signal
   }: {
     pageIndex: number
     blocks: PageBlock[]
+    refresh?: boolean
     progressPageNumber?: number
     progressTotalPages?: number
     signal?: AbortSignal
@@ -815,7 +918,6 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
     let dirty = false
     const pendingBlocks: PageBlock[] = []
     const failures: BatchFailure[] = []
-    let nextPageCache = analysisCacheRef.current
 
     const createPageResult = (cancelled: boolean) => ({
       cancelled,
@@ -861,7 +963,7 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
         text: block.text
       })
 
-      if (analysisCacheRef.current[cacheKey]) {
+      if (!shouldAnalyze(analysisCacheRef.current[cacheKey], refresh ? 'older' : 'missing')) {
         skipped += 1
       } else {
         pendingBlocks.push(block)
@@ -881,6 +983,8 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
           text: block.text
         })
         const result = await analyzeText(block.text, {
+          mokuroBubble: true,
+          neighbors: nearbyText(mokuroFile?.pages[pageIndex], block.blockIndex),
           provider: selectedProvider,
           language: analysisLanguage,
           signal
@@ -890,9 +994,8 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
       },
       onSettled: taskResult => {
         if (taskResult.status === 'fulfilled') {
-          nextPageCache = {
+          const nextPageCache = {
             ...analysisCacheRef.current,
-            ...nextPageCache,
             [taskResult.value.cacheKey]: taskResult.value.result
           }
           analysisCacheRef.current = nextPageCache
@@ -919,18 +1022,13 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
       }
     })
 
-    if (dirty) {
-      analysisCacheRef.current = nextPageCache
-      setAnalysisCache(nextPageCache)
-    }
-
     return createPageResult(cancelBatchRef.current || signal?.aborted || false)
   }
 
   const analyzeCurrentPage = async () => {
     if (!currentPage || currentBlocks.length === 0 || isBatchAnalyzing) return
 
-    const blocksToAnalyze = currentBlocks.filter(block => block.text.length > 0)
+    const blocksToAnalyze = currentBlocks.filter(block => hasDialogue(block.text))
 
     cancelBatchRef.current = false
     const batchAbortController = new AbortController()
@@ -966,6 +1064,10 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
         onSystemAwakeError: handleSystemAwakeError,
         onWakeLockError: handleWakeLockError
       })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed to save page'
+      setError(message)
+      toast.error(message)
     } finally {
       if (batchAbortControllerRef.current === batchAbortController) {
         batchAbortControllerRef.current = null
@@ -975,7 +1077,7 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
     }
   }
 
-  const analyzePageRange = async (predicatesOnly = false) => {
+  const analyzePageRange = async (mode: 'missing' | 'older' | 'predicates' = 'missing') => {
     if (!mokuroFile || isBatchAnalyzing) return
 
     const range = clampPageRange(
@@ -984,6 +1086,13 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
       mokuroFile.pages.length
     )
     if (!range) return
+    if (mode === 'older') {
+      if (!refreshRange?.count) return
+      const { from, to, count } = refreshRange
+      if (!window.confirm(analysisLanguage === 'zh'
+        ? `第 ${from === to ? from : `${from}–${to}`} 页：调用模型更新 ${count} 条旧版解析，可能产生费用。成功后替换旧结果，失败保留。继续？`
+        : `Pages ${from}–${to}: refresh ${count} older analyses? Model charges may apply. Only successful results replace originals.`)) return
+    }
 
     const t = UI_TEXT[analysisLanguage]
     cancelBatchRef.current = false
@@ -1014,7 +1123,7 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
           const page = mokuroFile.pages[pageIdx]
           const blocks = (page?.blocks ?? [])
             .map((block, blockIndex) => ({ block, blockIndex, text: getMokuroBlockText(block) }))
-            .filter(block => block.text.length > 0)
+            .filter(block => hasDialogue(block.text))
 
           setBatchProgress(prev => ({
             ...(prev ?? { completed: 0, skipped: 0, failed: 0, total: blocks.length }),
@@ -1025,7 +1134,7 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
             currentPage: pageIdx + 1
           }))
 
-          if (predicatesOnly) {
+          if (mode === 'predicates') {
             const store = predicatePages.current
             if (!store) throw new Error('Missing predicate cache')
             let completed = 0
@@ -1033,9 +1142,9 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
             for (const block of blocks) {
               if (batchAbortController.signal.aborted) { cancelled = true; break }
               const cached = analysisCacheRef.current[getCacheKey({ pageIndex: pageIdx, blockIndex: block.blockIndex, text: block.text })]
-              const targets = cached?.sentences.length ? cached.sentences.map(s => s.sentence) : splitTextIntoSentences(block.text)
-              const result = await store.fill(pageIdx, block.blockIndex, block.text, targets, selectedProvider, analysisLanguage, batchAbortController.signal)
-              if (result.skipped) skipped++
+              const targets = cached ? missingPredicateTargets(block.text, cached.sentences) : []
+              const result = targets.length ? await store.fill(pageIdx, block.blockIndex, block.text, targets, selectedProvider, analysisLanguage, batchAbortController.signal) : null
+              if (!result || result.skipped) skipped++
               else completed++
               setBatchProgress({ total: blocks.length, completed, skipped, failed: 0, currentPage: pageIdx + 1, totalPages: range.to - range.from + 1 })
             }
@@ -1044,6 +1153,7 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
           const result = await analyzePageBlocks({
             pageIndex: pageIdx,
             blocks,
+            refresh: mode === 'older',
             progressPageNumber: pageIdx + 1,
             progressTotalPages: range.to - range.from + 1,
             signal: batchAbortController.signal
@@ -1093,7 +1203,7 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
   const selectBlock = (blockIndex: number) => {
     const block = currentBlocks.find(b => b.blockIndex === blockIndex)
     if (!block || !block.text) return
-    setSentenceIndex(0)
+    setSentenceIndex(null)
     openSheet()
     setSelectedBlock({ pageIndex: currentPageIndex, blockIndex, text: block.text })
     // Keyboard navigation highlights a block without analyzing it; read it
@@ -1155,6 +1265,7 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
     cancelBatchRef.current = true
     batchAbortControllerRef.current?.abort()
     batchAbortControllerRef.current = null
+    bookVersion.current++
     directoryHandleRef.current = null
     setMokuroFile(null)
     onBookOpen(false)
@@ -1167,7 +1278,7 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
     analysisCacheRef.current = {}
     setAnalysisCache({})
     setSheetOpen(false)
-    setSentenceIndex(0)
+    setSentenceIndex(null)
     setBatchProgress(null)
     setBatchRangeFrom('1')
     setBatchRangeTo('1')
@@ -1175,7 +1286,8 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
     setError(null)
   }
 
-  const analyzedCountForCurrentPage = currentBlocks.filter(block => analysisCache[getCacheKey({
+  const dialogueBlocks = currentBlocks.filter(block => hasDialogue(block.text))
+  const analyzedCountForCurrentPage = dialogueBlocks.filter(block => analysisCache[getCacheKey({
     pageIndex: currentPageIndex,
     blockIndex: block.blockIndex,
     text: block.text
@@ -1184,13 +1296,60 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
   const zh = analysisLanguage === 'zh'
   const sentences = activeAnalysis?.sentences ?? []
   const choices = sentences.length ? sentences.map(item => item.sentence) : splitTextIntoSentences(selectedBlock?.text ?? '')
-  const index = Math.min(sentenceIndex, Math.max(choices.length - 1, 0))
+  const index = Math.min(sentenceIndex ?? firstDialogue(choices), Math.max(choices.length - 1, 0))
   const text = choices[index] ?? selectedBlock?.text ?? ''
-  const sentence = sentences[index]
+  const original = sentences[index]
+  const row = original && {
+    ...original,
+    words: original.words.filter(word => word.jlpt?.level !== 'N5'),
+    grammar: original.grammar.filter(note => note.jlpt?.level !== 'N5')
+  }
+  const supplementKey = JSON.stringify([mokuroProgressKey, selectedKey, selectedBlock?.text, text])
+  const needsSupplement = !!row && hasDialogue(text) && row.predicates === undefined && showTranslation && (wide || sheetOpen) && !isAnalyzing
+  const currentSupplement = supplement?.key === supplementKey ? supplement : null
+  useEffect(() => {
+    const store = predicatePages.current
+    if (!needsSupplement || !selectedBlock || !store) return
+    const controller = new AbortController()
+    const { signal } = controller
+    const { pageIndex, blockIndex, text: bubble } = selectedBlock
+    store.fill(pageIndex, blockIndex, bubble, [text], selectedProvider, analysisLanguage, signal)
+      .then(({ rows }) => {
+        if (!signal.aborted) setSupplement({ key: supplementKey, predicates: rows[0] })
+      })
+      .catch(() => {
+        if (!signal.aborted) setSupplement({ key: supplementKey, failed: true })
+      })
+    return () => controller.abort()
+  }, [needsSupplement, selectedBlock, text, selectedProvider, analysisLanguage, supplementKey])
+  const sentence = needsSupplement && currentSupplement?.predicates
+    ? { ...row, predicates: currentSupplement.predicates }
+    : row
+  const highlights = showTranslation && !isAnalyzing && sentence
+    ? getSentenceHighlights(sentence, choices.length > 1 ? text : selectedBlock?.text)
+    : []
+  const styles = getHighlightStyles(highlights)
+  const jumpToNote = (kind: 'word' | 'grammar', label: string) => {
+    const panel = analysisScrollRef.current
+    const note = panel?.querySelector<HTMLElement>(`[data-${kind}-note="${CSS.escape(label)}"]`)
+    if (!panel || !note) return
+    // Keep the manga stationary and leave space for the sticky sheet header.
+    note.focus({ preventScroll: true })
+    const bounds = note.getBoundingClientRect()
+    const top = panel.getBoundingClientRect().top + (panel.firstElementChild?.clientHeight ?? 0) + 8
+    const bottom = Math.min(panel.getBoundingClientRect().bottom, window.innerHeight) - 8
+    if (bounds.top < top) {
+      panel.scrollBy({ top: bounds.top - top })
+    } else if (bounds.bottom > bottom) {
+      panel.scrollBy({ top: Math.min(bounds.top - top, bounds.bottom - bottom) })
+    }
+  }
+  const highlightedText = styles.words.size || styles.grammar.size
+    ? <HighlightedSentence key={text} parts={highlights} styles={styles} zh={zh} jump={jumpToNote} />
+    : null
   const scoped = activeAnalysis && sentence
     ? { ...activeAnalysis, extractedText: text, sentences: [sentence], translation: sentence.translation, summary: sentence.context }
     : null
-  const predicateKey = JSON.stringify([mokuroName, selectedKey, selectedBlock?.text, text])
   const currentBlockPosition = keyboardBlockIndices.indexOf(selectedBlock?.blockIndex ?? -1)
   const closeSheet = () => {
     setSheetOpen(false)
@@ -1198,15 +1357,34 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
     window.scrollTo({ top: sheetOrigin.current, behavior: 'instant' })
   }
   const panel = (
-    <aside ref={analysisScrollRef} aria-label={t.selectedText} className={wide
+    <aside ref={analysisScrollRef} aria-label={t.selectedText}
+      onKeyDown={event => {
+        if (event.key === 'Enter' && event.target instanceof Element && event.target.closest('button, summary')) {
+          event.stopPropagation()
+        }
+      }}
+      className={wide
       ? 'sticky top-14 max-h-[calc(100vh-4rem)] min-w-0 self-start overflow-y-auto rounded-2xl border border-white/10 bg-gray-950 p-4'
       : 'fixed inset-x-0 bottom-0 z-50 max-h-[62dvh] overflow-y-auto overscroll-contain rounded-t-2xl border border-white/20 bg-gray-950 p-4 pb-[max(1rem,env(safe-area-inset-bottom))] text-white shadow-xl'}>
-      <div className="sticky top-0 z-10 flex flex-wrap items-center justify-between gap-2 bg-gray-950 py-2 text-sm">
+      <div className="sticky -top-4 z-20 flex flex-wrap items-center justify-between gap-2 bg-gray-950 py-2 text-sm">
         <span className="text-gray-400">{t.selectedText}</span>
         {!wide && <button type="button" onClick={closeSheet} className="rounded border border-white/20 px-3 py-2">{zh ? '收起' : 'Close'}</button>}
       </div>
       {selectedBlock ? <>
-        <p lang="ja" className="whitespace-pre-wrap break-words font-japanese text-xl leading-relaxed text-white">{selectedBlock.text}</p>
+        {choices.length > 1 ? (
+          <div className="space-y-1">
+            {choices.map((choice, i) => i === index && highlightedText ? (
+              <div key={i} lang="ja" aria-current="true" className="whitespace-pre-wrap break-words rounded border-l-2 border-amber-300 bg-amber-400/10 px-2 py-1.5 font-japanese text-lg leading-relaxed text-amber-100">
+                {highlightedText}
+              </div>
+            ) : (
+              <button key={i} type="button" lang="ja" aria-pressed={i === index} onClick={() => setSentenceIndex(i)}
+                className={`block w-full select-text whitespace-pre-wrap break-words rounded border-l-2 px-2 py-1.5 text-left font-japanese text-lg leading-relaxed ${i === index ? 'border-amber-300 bg-amber-400/10 text-amber-100' : 'border-transparent text-gray-200 hover:bg-white/5'}`}>
+                {choice}
+              </button>
+            ))}
+          </div>
+        ) : <p lang="ja" className="whitespace-pre-wrap break-words font-japanese text-xl leading-relaxed text-white">{highlightedText ?? selectedBlock.text}</p>}
         {!wide && <div className="my-2 flex gap-4 text-sm">
           {([-1, 1] as const).map(step => {
             const target = keyboardBlockIndices[currentBlockPosition + step]
@@ -1216,29 +1394,21 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
             </button>
           })}
         </div>}
-        {choices.length > 1 && <div className="my-3 space-y-1">
-          {choices.map((choice, i) => <button key={i} type="button" lang="ja" aria-pressed={i === index} onClick={() => setSentenceIndex(i)}
-            className={`block w-full rounded p-2 text-left font-japanese ${i === index ? 'bg-amber-400/20 text-amber-100' : 'bg-white/5 text-gray-200'}`}>
-            {choice}
-          </button>)}
-        </div>}
         <div className="my-2 flex flex-wrap gap-3 text-sm">
-          {scoped?.translation && <button type="button" aria-expanded={showTranslation} onClick={toggleTranslation} className="py-2 text-cyan-300">
-            {showTranslation ? (zh ? '收起译文' : 'Hide translation') : (zh ? '显示译文' : 'Show translation')}
+          {scoped && <button type="button" aria-controls="mokuro-sentence-notes" aria-expanded={showTranslation} onClick={toggleTranslation} className="py-2 text-cyan-300">
+            {showTranslation ? (zh ? '收起译文与解析' : 'Hide translation and notes') : (zh ? '显示译文与解析' : 'Show translation and notes')}
           </button>}
           <button type="button" disabled={isAnalyzing || isBatchAnalyzing} onClick={() => void analyzeSelection(selectedBlock, true)} className="py-2 text-gray-400">
             {isAnalyzing ? t.analyzing : t.reanalyze}
           </button>
         </div>
-        {text && <PredicateDetails key={predicateKey} cacheKey={predicateKey} cache={predicateCache} sentence={text} provider={selectedProvider} language={analysisLanguage}
-          load={async signal => {
-            const store = predicatePages.current
-            if (!store) throw new Error('Missing predicate cache')
-            const result = await store.fill(selectedBlock.pageIndex, selectedBlock.blockIndex, selectedBlock.text, [text], selectedProvider, analysisLanguage, signal)
-            return result.rows[0]
-          }} />}
-        <div className="mt-3">
-          <MokuroAnalysisPanel analysisResult={scoped} isAnalyzing={isAnalyzing} selectedText={text} language={analysisLanguage} hideSelectedText showTranslation={showTranslation} />
+        <div id="mokuro-sentence-notes" hidden={!!scoped && !isAnalyzing && !showTranslation} className="mb-2">
+          <MokuroAnalysisPanel analysisResult={scoped} isAnalyzing={isAnalyzing} selectedText={text} language={analysisLanguage} hideSelectedText compact highlightStyles={styles} />
+          {needsSupplement && !sentence.predicates && <p role="status" className="mt-1 text-xs text-gray-400">
+            {currentSupplement?.failed
+              ? (zh ? '活用补充失败，重新展开解析可重试。' : 'Could not load conjugations. Reopen notes to retry.')
+              : (zh ? '正在补充活用…' : 'Loading conjugations…')}
+          </p>}
         </div>
       </> : <p className="text-gray-400">{t.focusHint}</p>}
     </aside>
@@ -1370,7 +1540,7 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
                 {isBatchAnalyzing ? t.analyzingPage : t.analyzePage}
               </button>
 
-              <div className="flex items-center gap-1.5 rounded-lg border border-white/10 bg-gray-950/40 px-2 py-1.5">
+              <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-white/10 bg-gray-950/40 px-2 py-1.5">
                 <Layers size={14} className="text-purple-300" />
                 <input
                   type="number"
@@ -1404,7 +1574,12 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
                 </button>
                 <button type="button" disabled={isBatchAnalyzing || Number(batchRangeFrom) > Number(batchRangeTo)}
                   className="rounded-md border border-purple-400/40 px-2 py-1.5 text-sm text-purple-100 disabled:opacity-40"
-                  onClick={() => void analyzePageRange(true)}>{zh ? '补全范围内谓语' : 'Fill missing predicates'}</button>
+                  onClick={() => void analyzePageRange('predicates')}>{zh ? '补全范围内谓语' : 'Fill missing predicates'}</button>
+                <button type="button" disabled={isBatchAnalyzing || !refreshRange?.count}
+                  className="rounded-md border border-amber-400/40 px-2 py-1.5 text-sm text-amber-100 disabled:opacity-40"
+                  onClick={() => void analyzePageRange('older')}>
+                  {zh ? '更新旧版解析' : 'Refresh older notes'} ({isBatchAnalyzing ? '…' : refreshRange?.count ?? 0})
+                </button>
                 {Number(batchRangeFrom) > Number(batchRangeTo) && !isBatchAnalyzing && (
                   <span className="text-xs text-red-300">{t.rangeInvalid}</span>
                 )}
@@ -1446,6 +1621,10 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
               <p className="text-xs uppercase tracking-wide text-gray-500">{t.cache}</p>
               <p className="mt-1 text-xs font-semibold text-white">
                 {cacheStatus}
+                {(quality.rejected > 0 || quality.errors > 0) && <span className="block text-amber-300">
+                  {zh ? `导入检查：隔离 ${quality.rejected} 条，读取失败 ${quality.errors} 份。可批量补缺。` : `Import: ${quality.rejected} rejected, ${quality.errors} read errors. Run batch to fill gaps.`}
+                  {quality.pages && (zh ? ' 页码：' : ' Pages: ') + quality.pages}
+                </span>}
               </p>
               <p className="mt-0.5 text-[11px] text-gray-500">
                 {cacheStorageMode === 'directory' ? DIRECTORY_CACHE_DISPLAY_PATH : 'localStorage'}
@@ -1586,7 +1765,7 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
                   <Search size={16} className="text-cyan-300" />
                   <h3 className="font-semibold text-white">{t.ocrBlocks}</h3>
                   <span className="ml-auto rounded-full border border-white/10 px-2 py-0.5 text-xs text-gray-400">
-                    {analyzedCountForCurrentPage} / {currentBlocks.length}
+                    {analyzedCountForCurrentPage} / {dialogueBlocks.length}
                   </span>
                 </div>
                 {currentBlocks.length > 0 ? (

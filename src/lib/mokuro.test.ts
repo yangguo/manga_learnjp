@@ -132,6 +132,15 @@ describe('mokuro analysis cache', () => {
     }
   }
 
+  it('keeps useful legacy notes when only the embedded predicate is invalid', () => {
+    const sentence = { sentence: '食べた', words: [], grammar: [], context: '', translation: '吃了' }
+    const analyses = { test: { ...result, sentences: [{ ...sentence, predicates: 'invalid' }, { ...sentence, predicates: [] }] } }
+    const parsed = parseMokuroPageAnalysisCacheContent(JSON.stringify({ version: 3, analyses }))
+    expect(parsed.analyses.test.sentences[0].predicates).toBeUndefined()
+    expect(parsed.analyses.test.sentences[0].translation).toBe('吃了')
+    expect(parsed.analyses.test.sentences[1].predicates).toEqual([])
+  })
+
   it('uses provider and language in cache keys', () => {
     expect(createMokuroAnalysisCacheKey({
       provider: 'openai-format',
