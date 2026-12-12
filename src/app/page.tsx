@@ -23,6 +23,8 @@ export default function Home() {
   const [imageAnalysisLanguage, setImageAnalysisLanguage] = useState<AnalysisLanguage>('zh')
   const [isWordBankOpen, setIsWordBankOpen] = useState(false)
   const [isReviewOpen, setIsReviewOpen] = useState(false)
+  const [bookOpen, setBookOpen] = useState(false)
+  const reading = analysisMode === 'mokuro' && bookOpen
 
   const openReview = () => {
     setIsWordBankOpen(false)
@@ -66,17 +68,17 @@ export default function Home() {
 
   return (
     <div className="min-h-screen">
-      <Header
+      {!reading && <Header
         onOpenWordBank={() => setIsWordBankOpen(true)}
         onOpenReview={openReview}
-      />
+      />}
       
-      <main className="container mx-auto px-4 py-8">
+      <main className={reading ? 'mx-auto max-w-7xl px-1 sm:px-4' : 'container mx-auto px-4 py-8'}>
         <motion.div
           initial={{ opacity: 0, y: 20 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.6 }}
-          className="text-center mb-8"
+          className={reading ? 'hidden' : 'text-center mb-8'}
         >
           <h1 className="text-3xl md:text-5xl font-bold bg-gradient-to-r from-purple-400 to-pink-400 bg-clip-text text-transparent mb-3">
             Learn Japanese Through Manga
@@ -86,7 +88,7 @@ export default function Home() {
           </p>
         </motion.div>
 
-        <div className="space-y-6 max-w-7xl mx-auto">
+        <div className={reading ? 'mx-auto' : 'space-y-6 max-w-7xl mx-auto'}>
           <AnimatePresence>
             {error && (
               <motion.div
@@ -116,6 +118,7 @@ export default function Home() {
           </AnimatePresence>
 
           <motion.div
+            hidden={reading}
             initial={{ opacity: 0, y: 20 }}
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.6, delay: 0.2 }}
@@ -149,7 +152,7 @@ export default function Home() {
             transition={{ duration: 0.6, delay: 0.4 }}
           >
             {analysisMode === 'mokuro' ? (
-              <MokuroReader />
+              <MokuroReader onBookOpen={setBookOpen} onOpenWordBank={() => setIsWordBankOpen(true)} onReview={openReview} />
             ) : analysisMode === 'text' ? (
               analysisResult ? (
                 <TextViewer analysisResult={analysisResult} language={imageAnalysisLanguage} />

@@ -331,7 +331,14 @@ const collectDirectoryFiles = async (
   return files
 }
 
-export default function MokuroReader() {
+interface ReaderActions {
+  onBookOpen: (open: boolean) => void
+  onOpenWordBank: () => void
+  onReview: () => void
+}
+
+export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: ReaderActions) {
+  const [moreOpen, setMoreOpen] = useState(false)
   const [mokuroFile, setMokuroFile] = useState<MokuroFile | null>(null)
   const [mokuroName, setMokuroName] = useState<string | null>(null)
   const [directoryName, setDirectoryName] = useState<string | null>(null)
@@ -660,6 +667,9 @@ export default function MokuroReader() {
     }
 
     setMokuroFile(parsedMokuro)
+    onBookOpen(true)
+    setMoreOpen(false)
+    requestAnimationFrame(() => window.scrollTo({ top: 0, behavior: 'instant' }))
     setMokuroName(plan.mokuroFile.name)
     setDirectoryName(selectedDirectoryName)
     setImageFiles(loadedImages)
@@ -735,6 +745,7 @@ export default function MokuroReader() {
     cancelSpeech()
     const nextPage = Math.min(Math.max(pageIndex, 0), mokuroFile.pages.length - 1)
     setCurrentPageIndex(nextPage)
+    window.scrollTo({ top: 0, behavior: 'instant' })
     setSheetOpen(false)
     setSelectedBlock(null)
     if (!isBatchAnalyzing) {
@@ -1146,6 +1157,8 @@ export default function MokuroReader() {
     batchAbortControllerRef.current = null
     directoryHandleRef.current = null
     setMokuroFile(null)
+    onBookOpen(false)
+    setMoreOpen(false)
     setMokuroName(null)
     setDirectoryName(null)
     setImageFiles([])
@@ -1186,7 +1199,7 @@ export default function MokuroReader() {
   }
   const panel = (
     <aside ref={analysisScrollRef} aria-label={t.selectedText} className={wide
-      ? 'sticky top-4 max-h-[calc(100vh-2rem)] min-w-0 self-start overflow-y-auto rounded-2xl border border-white/10 bg-gray-950 p-4'
+      ? 'sticky top-14 max-h-[calc(100vh-4rem)] min-w-0 self-start overflow-y-auto rounded-2xl border border-white/10 bg-gray-950 p-4'
       : 'fixed inset-x-0 bottom-0 z-50 max-h-[62dvh] overflow-y-auto overscroll-contain rounded-t-2xl border border-white/20 bg-gray-950 p-4 pb-[max(1rem,env(safe-area-inset-bottom))] text-white shadow-xl'}>
       <div className="sticky top-0 z-10 flex flex-wrap items-center justify-between gap-2 bg-gray-950 py-2 text-sm">
         <span className="text-gray-400">{t.selectedText}</span>
@@ -1232,8 +1245,23 @@ export default function MokuroReader() {
   )
 
   return (
-    <div className="w-full max-w-7xl mx-auto space-y-6">
-      <div className="rounded-2xl border border-gray-700 bg-white/5 backdrop-blur-xl p-4 md:p-5">
+    <div className={`w-full max-w-7xl mx-auto ${mokuroFile ? 'space-y-1' : 'space-y-6'}`}>
+      {mokuroFile && (
+        <nav aria-label={zh ? '漫画阅读' : 'Manga reader'} className="sticky top-0 z-20 flex items-center gap-1 rounded-lg bg-gray-950 px-2 py-1 text-sm text-white sm:gap-3">
+          <h1 className="min-w-0 flex-1 truncate font-semibold" title={mokuroFile.title || mokuroName || ''}>{mokuroFile.title || mokuroName}</h1>
+          <button type="button" aria-label={t.previousPage} disabled={currentPageIndex === 0} onClick={() => goToPage(currentPageIndex - 1)} className="p-2.5 disabled:opacity-40"><ChevronLeft size={18} /></button>
+          <input type="number" aria-label={t.page} min={1} max={pageCount} value={currentPageIndex + 1} onChange={e => goToPage(Number(e.target.value) - 1)} className="w-14 rounded border border-white/20 bg-gray-950 p-1 text-center" />
+          <span className="text-gray-400">/ {pageCount}</span>
+          <button type="button" aria-label={t.nextPage} disabled={currentPageIndex >= pageCount - 1} onClick={() => goToPage(currentPageIndex + 1)} className="p-2.5 disabled:opacity-40"><ChevronRight size={18} /></button>
+          <button type="button" aria-expanded={moreOpen} aria-controls="mokuro-tools" onClick={() => setMoreOpen(!moreOpen)} className="rounded border border-white/20 px-3 py-2">{zh ? '更多' : 'More'}</button>
+        </nav>
+      )}
+      <div id="mokuro-tools" hidden={!!mokuroFile && !moreOpen} className="rounded-2xl border border-gray-700 bg-white/5 backdrop-blur-xl p-4 md:p-5">
+        {mokuroFile && <div className="mb-3 flex gap-4 text-sm text-cyan-200">
+          <button type="button" onClick={onOpenWordBank}>{zh ? '生词本' : 'Word bank'}</button>
+          <button type="button" onClick={onReview}>{zh ? '复习' : 'Review'}</button>
+          <a href="/sources">{zh ? '等级数据来源' : 'JLPT sources'}</a>
+        </div>}
         <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
           <div className="min-w-0">
             <div className="flex items-center gap-3">
@@ -1496,48 +1524,9 @@ export default function MokuroReader() {
 
       {mokuroFile && currentPage ? (
         <div className="grid gap-5 xl:grid-cols-[minmax(0,1fr)_400px]">
-          <section className="min-w-0 rounded-2xl border border-white/10 bg-white/5 p-3 md:p-4">
-            <div className="mb-3 flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
-              <div>
-                <h3 className="font-semibold text-white">
-                  {analysisLanguage === 'zh'
-                    ? `${t.page} ${currentPageIndex + 1} ${t.of} ${pageCount}`
-                    : `${t.page} ${currentPageIndex + 1} ${t.of} ${pageCount}`}
-                </h3>
-                <p className="truncate text-xs text-gray-400" title={currentPage.img_path}>
-                  {currentPage.img_path}
-                </p>
-              </div>
+          <section className="min-w-0">
 
-              <div className="flex items-center gap-2">
-                <button
-                  onClick={() => goToPage(currentPageIndex - 1)}
-                  disabled={currentPageIndex === 0}
-                  className="rounded-lg border border-white/10 bg-white/5 p-2 text-gray-200 transition-colors hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-40"
-                  aria-label={t.previousPage}
-                >
-                  <ChevronLeft size={18} />
-                </button>
-                <input
-                  type="number"
-                  min={1}
-                  max={pageCount}
-                  value={currentPageIndex + 1}
-                  onChange={event => goToPage(Number(event.target.value) - 1)}
-                  className="h-9 w-20 rounded-lg border border-white/10 bg-gray-950 px-2 text-center text-sm text-white"
-                />
-                <button
-                  onClick={() => goToPage(currentPageIndex + 1)}
-                  disabled={currentPageIndex >= pageCount - 1}
-                  className="rounded-lg border border-white/10 bg-white/5 p-2 text-gray-200 transition-colors hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-40"
-                  aria-label={t.nextPage}
-                >
-                  <ChevronRight size={18} />
-                </button>
-              </div>
-            </div>
-
-            <div ref={pageContainerRef} className="overflow-auto rounded-xl bg-gray-950/70 p-2">
+            <div ref={pageContainerRef} className="overflow-auto rounded-xl bg-gray-950/70">
               {currentImage ? (
                 <div
                   className="relative mx-auto overflow-hidden rounded-lg bg-black"
