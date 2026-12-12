@@ -1,15 +1,17 @@
 'use client'
 
 import { motion } from 'framer-motion'
+import type { ReactNode } from 'react'
+import type { getHighlightStyles } from '@/lib/sentence-highlights'
 import { BookOpen, Loader2, Quote, Sparkles, Star } from 'lucide-react'
 import toast from 'react-hot-toast'
-import { getLearningGrammarInTextOrder, getVocabularyInTextOrder } from '@/lib/analysis-order'
+import { getGrammarNotes, getVocabularyInTextOrder, type GrammarNote } from '@/lib/analysis-order'
 import { isPersistableAnalysis } from '@/lib/jlpt-calibration'
 import { useWordBankStore } from '@/lib/word-bank-store'
 import { useGrammarBankStore } from '@/lib/grammar-bank-store'
 import { toSavedGrammar } from '@/lib/grammar-bank'
 import JLPTBadge from '@/components/JLPTBadge'
-import type { AnalysisLanguage, AnalysisResult, GrammarPattern, WordAnalysis } from '@/lib/types'
+import type { AnalysisLanguage, AnalysisResult, WordAnalysis } from '@/lib/types'
 
 interface MokuroAnalysisPanelProps {
   analysisResult: AnalysisResult | null
@@ -18,6 +20,8 @@ interface MokuroAnalysisPanelProps {
   language: AnalysisLanguage
   hideSelectedText?: boolean
   showTranslation?: boolean
+  compact?: boolean
+  highlightStyles?: ReturnType<typeof getHighlightStyles>
 }
 
 const UI_TEXT = {
@@ -33,7 +37,7 @@ const UI_TEXT = {
     vocabulary: '词汇',
     item: '项',
     noVocabulary: '当前文本没有需要显示的词汇。',
-    grammar: '语法',
+    grammar: '语法与活用',
     pattern: '个语法点',
     noGrammar: '没有需要特别学习的语法点。',
     example: '例句',
@@ -52,7 +56,7 @@ const UI_TEXT = {
     vocabulary: 'Vocabulary',
     item: 'item',
     noVocabulary: 'No vocabulary to display in this selection.',
-    grammar: 'Grammar',
+    grammar: 'Grammar and conjugation',
     pattern: 'pattern',
     noGrammar: 'No grammar patterns need special focus in this selection.',
     example: 'Example',
@@ -61,13 +65,28 @@ const UI_TEXT = {
   }
 } satisfies Record<AnalysisLanguage, Record<string, string>>
 
+function LearningSection({ compact, title, count, unit, icon, children }: {
+  compact: boolean; title: string; count: number; unit: string; icon: ReactNode; children: ReactNode
+}) {
+  if (compact && !count) return null
+  return <section className={compact ? 'border-t border-white/10 pt-2' : 'rounded-2xl border border-white/10 bg-white/5 p-4'}>
+    <div className={compact ? 'flex items-center gap-2 text-xs' : 'mb-3 flex items-center gap-2'}>
+      {!compact && icon}<h3 className="font-semibold text-white">{title}</h3>
+      <span className="ml-auto text-xs text-gray-500">{count} {unit}</span>
+    </div>
+    {children}
+  </section>
+}
+
 export default function MokuroAnalysisPanel({
   analysisResult,
   isAnalyzing,
   selectedText,
   language,
   hideSelectedText = false,
-  showTranslation = true
+  showTranslation = true,
+  highlightStyles,
+  compact = false
 }: MokuroAnalysisPanelProps) {
   const t = UI_TEXT[language]
   const selectedTextHeader = !hideSelectedText && selectedText ? (
@@ -129,16 +148,16 @@ export default function MokuroAnalysisPanel({
   const vocabulary = getVocabularyInTextOrder(analysisResult.sentences)
   const persistJLPT = isPersistableAnalysis(analysisResult)
 
-  const learningGrammar = getLearningGrammarInTextOrder(analysisResult.sentences)
+  const learningGrammar = analysisResult.sentences.flatMap(getGrammarNotes)
 
   return (
     <motion.div
       initial={{ opacity: 0, y: 8 }}
       animate={{ opacity: 1, y: 0 }}
-      className="space-y-4"
+      className={compact ? 'space-y-2 rounded-xl border border-white/10 bg-gray-950/40 p-2.5' : 'space-y-4'}
     >
       {(!hideSelectedText && selectedText) || (showTranslation && analysisResult.translation) ? (
-        <section className="rounded-2xl border border-white/10 bg-gray-950/40 p-3">
+        <section className={compact ? undefined : 'rounded-2xl border border-white/10 bg-gray-950/40 p-3'}>
           {!hideSelectedText && selectedText && (
             <>
               <p className="mb-1 text-xs text-gray-500">{t.selectedText}</p>
@@ -162,23 +181,18 @@ export default function MokuroAnalysisPanel({
         </p>
       )}
 
-      <section className="rounded-2xl border border-white/10 bg-white/5 p-4">
-        <div className="mb-3 flex items-center gap-2">
-          <BookOpen size={16} className="text-amber-300" />
-          <h3 className="font-semibold text-white">{t.vocabulary}</h3>
-          <span className="ml-auto text-xs text-gray-500">
-            {vocabulary.length} {t.item}{language === 'en' && vocabulary.length !== 1 ? 's' : ''}
-          </span>
-        </div>
+      <LearningSection compact={compact} title={t.vocabulary} count={vocabulary.length} unit={t.item + (language === 'en' && vocabulary.length !== 1 ? 's' : '')} icon={<BookOpen size={16} className="text-amber-300" />}>
         {vocabulary.length > 0 ? (
-          <ul className="mt-3 space-y-2">
+          <ul className={compact ? 'divide-y divide-white/10' : 'mt-3 space-y-2'}>
             {vocabulary.map((word, index) => (
               <VocabularyCard
                 key={`${word.word}-${word.reading}-${index}`}
                 word={word}
+                highlight={highlightStyles?.words.get(word.word)}
                 language={language}
                 sourceSentence={selectedText}
                 persistJLPT={persistJLPT}
+                compact={compact}
               />
             ))}
           </ul>
@@ -187,26 +201,21 @@ export default function MokuroAnalysisPanel({
             {t.noVocabulary}
           </p>
         )}
-      </section>
+      </LearningSection>
 
-      <section className="rounded-2xl border border-white/10 bg-white/5 p-4">
-        <div className="mb-3 flex items-center gap-2">
-          <Sparkles size={16} className="text-purple-300" />
-          <h3 className="font-semibold text-white">{t.grammar}</h3>
-          <span className="ml-auto text-xs text-gray-500">
-            {learningGrammar.length} {t.pattern}{language === 'en' && learningGrammar.length !== 1 ? 's' : ''}
-          </span>
-        </div>
+      <LearningSection compact={compact} title={t.grammar} count={learningGrammar.length} unit={t.pattern + (language === 'en' && learningGrammar.length !== 1 ? 's' : '')} icon={<Sparkles size={16} className="text-purple-300" />}>
         {learningGrammar.length > 0 ? (
-          <ul className="mt-3 space-y-2">
+          <ul className={compact ? 'divide-y divide-white/10' : 'mt-3 space-y-2'}>
             {learningGrammar.map((pattern, index) => (
               <GrammarCard
                 key={`${pattern.pattern}-${index}`}
                 pattern={pattern}
+                highlight={highlightStyles?.grammar.get(pattern.label)}
                 language={language}
                 sourceSentence={selectedText}
                 exampleLabel={t.example}
                 saveError={t.grammarSaveError}
+                compact={compact}
               />
             ))}
           </ul>
@@ -215,24 +224,31 @@ export default function MokuroAnalysisPanel({
             {t.noGrammar}
           </p>
         )}
-      </section>
+      </LearningSection>
     </motion.div>
   )
 }
 
+const compactNoteClass = 'py-1.5 text-sm leading-snug focus:rounded-md focus:bg-cyan-300/10 focus:outline focus:outline-2 focus:outline-cyan-300'
+
 function GrammarCard({
+  highlight,
   pattern,
   language,
   sourceSentence,
   exampleLabel,
-  saveError
+  saveError,
+  compact
 }: {
-  pattern: GrammarPattern
+  pattern: GrammarNote
+  highlight?: string
   language: AnalysisLanguage
   sourceSentence: string | null
   exampleLabel: string
   saveError: string
+  compact: boolean
 }) {
+  const { predicate, label } = pattern
   const saved = useGrammarBankStore(state => state.isSaved(pattern.pattern))
   const toggleGrammar = useGrammarBankStore(state => state.toggleGrammar)
   const handleToggle = () => {
@@ -241,9 +257,14 @@ function GrammarCard({
   }
 
   return (
-    <li className="rounded-lg border border-white/10 bg-gray-950/40 p-3">
-      <div className="flex items-start justify-between gap-3">
-        <p className="font-japanese font-semibold text-white">{pattern.pattern}</p>
+    <li data-grammar-note={highlight && label} tabIndex={highlight ? -1 : undefined}
+      className={compact ? compactNoteClass : 'rounded-lg border border-white/10 bg-gray-950/40 p-3'}>
+      <div className={compact ? 'flex items-center justify-between gap-2' : 'flex items-start justify-between gap-3'}>
+        <p className="min-w-0 break-words font-japanese font-semibold text-white">
+          <span className={highlight}>{label}</span>
+          {predicate && <span className="ml-2 rounded bg-violet-400/15 px-1 text-xs font-normal text-violet-200">{language === 'zh' ? '谓语' : 'Predicate'}</span>}
+          {predicate && label !== pattern.pattern && <span className="ml-2 text-xs font-normal text-gray-400">{pattern.pattern}</span>}
+        </p>
         <div className="flex shrink-0 items-center gap-1">
           <JLPTBadge classification={pattern.jlpt} language={language} />
           <button
@@ -259,9 +280,15 @@ function GrammarCard({
           </button>
         </div>
       </div>
-      <p className="mt-1 text-sm text-gray-100">{pattern.explanation}</p>
+      {predicate ? (
+        <div className="break-words text-sm text-gray-100">
+          <p><span className="mr-1 text-xs text-gray-400">{language === 'zh' ? '原形' : 'Base'}</span><span lang="ja">{predicate.lemma}</span> · {predicate.meaning}</p>
+          {pattern.explanation && pattern.explanation !== predicate.meaning && <p>{pattern.explanation}</p>}
+          <p><span className="mr-1 text-xs text-gray-400">{language === 'zh' ? '活用' : 'Conjugation'}</span>{predicate.conjugation}</p>
+        </div>
+      ) : <p className={compact ? 'break-words text-gray-100' : 'mt-1 text-sm text-gray-100'}>{pattern.explanation}</p>}
       {pattern.example ? (
-        <p className="mt-1 text-xs italic text-gray-500">
+        <p className={compact ? 'mt-0.5 break-words text-xs text-gray-400' : 'mt-1 text-xs italic text-gray-500'}>
           {exampleLabel}: <span className="font-japanese text-gray-400">{pattern.example}</span>
         </p>
       ) : null}
@@ -270,21 +297,29 @@ function GrammarCard({
 }
 
 interface VocabularyCardProps {
+  highlight?: string
   word: WordAnalysis
   language: AnalysisLanguage
   sourceSentence: string | null
   persistJLPT: boolean
+  compact: boolean
 }
 
-function VocabularyCard({ word, language, sourceSentence, persistJLPT }: VocabularyCardProps) {
+function VocabularyCard({ word, language, sourceSentence, persistJLPT, compact, highlight }: VocabularyCardProps) {
   return (
-    <li className="rounded-lg border border-white/10 bg-gray-950/40 p-3">
+    <li data-word-note={highlight && word.word} tabIndex={highlight ? -1 : undefined}
+      className={compact ? compactNoteClass : 'rounded-lg border border-white/10 bg-gray-950/40 p-3'}>
       <div className="flex items-start justify-between gap-3">
-        <div>
-          <p className="font-japanese font-semibold text-white">{word.word}</p>
-          <p className="text-xs text-gray-400">{word.reading}</p>
+        <div className={compact ? 'min-w-0 break-words' : undefined}>
+          <p className={compact ? 'font-japanese text-white' : 'font-japanese font-semibold text-white'}>
+            <strong className={highlight}>{word.word}</strong>
+            {compact && word.reading && word.reading !== word.word && <span className="ml-2 text-xs text-gray-400">{word.reading}</span>}
+          </p>
+          {compact ? (
+            <p className="text-gray-100">{word.partOfSpeech && <span className="mr-2 text-xs text-gray-400">{word.partOfSpeech}</span>}{word.meaning}</p>
+          ) : <p className="text-xs text-gray-400">{word.reading}</p>}
         </div>
-        <div className="flex items-center gap-1">
+        <div className="flex shrink-0 items-center gap-1">
           <JLPTBadge classification={word.jlpt} language={language} />
           <WordSaveButton
             word={word}
@@ -293,8 +328,10 @@ function VocabularyCard({ word, language, sourceSentence, persistJLPT }: Vocabul
           />
         </div>
       </div>
-      <p className="mt-1 text-sm text-gray-100">{word.meaning}</p>
-      <p className="mt-0.5 text-xs text-gray-500">{word.partOfSpeech}</p>
+      {!compact && <>
+        <p className="mt-1 text-sm text-gray-100">{word.meaning}</p>
+        <p className="mt-0.5 text-xs text-gray-500">{word.partOfSpeech}</p>
+      </>}
     </li>
   )
 }

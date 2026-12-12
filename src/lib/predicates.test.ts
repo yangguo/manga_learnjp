@@ -27,6 +27,19 @@ it('retries Japanese explanatory prose once in Chinese mode', async () => {
   expect(fetcher).toHaveBeenCalledTimes(2)
 })
 
+it('gives a targeted supplement one unambiguous response schema and handles flat single-target replies', async () => {
+  const fetcher = vi.fn(async (_url: string, init: RequestInit) => {
+    const prompt = JSON.parse(String(init.body)).messages[0].content
+    expect(prompt).not.toContain('Return only JSON {"predicates"')
+    expect(prompt).toContain('Return only JSON {"rows"')
+    return Response.json({ choices: [{ message: { content: JSON.stringify({ predicates: [predicate] }) } }] })
+  })
+  vi.stubGlobal('fetch', fetcher)
+  const result = await requestPredicates('https://example.invalid', 'model', undefined, 'え？まだ食べてない。', 'zh', ['まだ食べてない。'])
+  expect(result.rows).toEqual([[predicate]])
+  expect(fetcher).toHaveBeenCalledOnce()
+})
+
 it('reads a fenced response from a compatible chat endpoint', async () => {
   const content = ['```json', JSON.stringify({ predicates: [predicate] }), '```'].join('\n')
   vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ choices: [{ message: { content } }] })))

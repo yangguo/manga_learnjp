@@ -2,6 +2,7 @@ import type { JLPTClassification } from './jlpt-levels'
 import type { GrammarJLPTClassification } from './jlpt-levels'
 
 export interface WordAnalysis {
+  surface?: string
   word: string
   reading: string
   meaning: string
@@ -38,6 +39,7 @@ export interface SavedWord {
 }
 
 export interface GrammarPattern {
+  surfaceParts?: string[]
   pattern: string
   explanation: string
   example: string
@@ -75,6 +77,8 @@ export type AnalysisLanguage = 'zh' | 'en'
 
 export interface SentenceAnalysis {
   sentence: string
+  /** Absent on legacy entries; an empty list means no explicit predicate. */
+  predicates?: import('./predicates').Predicate[]
   translation: string
   words: WordAnalysis[]
   grammar: GrammarPattern[]
@@ -104,7 +108,12 @@ export interface ReadingModeResult {
   grammarCalibration?: GrammarCalibrationMeta
 }
 
+// Prompt/output revision, independent of the page file format and JLPT datasets.
+export const BUBBLE_ANALYSIS_VERSION = 2
+
 export interface AnalysisResult {
+  analysisVersion?: number
+  analysisModel?: string
   extractedText: string
   sentences: SentenceAnalysis[]
   translation: string

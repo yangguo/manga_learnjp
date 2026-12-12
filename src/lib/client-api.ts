@@ -22,6 +22,8 @@ interface AnalyzeImageOptions {
 }
 
 interface AnalyzeTextOptions {
+  neighbors?: string[]
+  mokuroBubble?: boolean
   provider?: AIProvider
   language?: AnalysisLanguage
   signal?: AbortSignal
@@ -44,6 +46,7 @@ export async function analyzeText(
     },
     body: JSON.stringify({
       text,
+      ...(options.mokuroBubble && { mokuroBubble: true, neighbors: options.neighbors, excludeN5: true }),
       provider,
       analysisLanguage: language
     }),

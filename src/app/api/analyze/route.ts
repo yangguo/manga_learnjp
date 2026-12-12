@@ -5,6 +5,8 @@ import { type AIProvider, type AnalysisLanguage, type AnalysisResult, type OpenA
 
 interface AnalysisRequest {
   predicateOnly?: boolean
+  neighbors?: string[]
+  mokuroBubble?: boolean
   targets?: string[]
   text?: string
   imageBase64?: string
@@ -20,7 +22,7 @@ export const maxDuration = 300 // 5 minutes for reading mode analysis
 
 export async function POST(request: NextRequest) {
   try {
-    const { predicateOnly, targets, text, imageBase64, provider = 'openai', mangaMode = false, simpleAnalysisMode = false, readingMode = false, analysisLanguage = 'en', excludeN5 = false }: AnalysisRequest = await request.json()
+    const { neighbors, mokuroBubble, predicateOnly, targets, text, imageBase64, provider = 'openai', mangaMode = false, simpleAnalysisMode = false, readingMode = false, analysisLanguage = 'en', excludeN5 = false }: AnalysisRequest = await request.json()
 
     if (predicateOnly && (typeof text !== 'string' || !text.trim() || imageBase64 || (targets !== undefined && (!Array.isArray(targets) || !targets.length || targets.some(t => typeof t !== 'string' || !t.trim()))))) {
       return NextResponse.json({ error: 'Expected sentence text' }, { status: 400 })
@@ -93,7 +95,7 @@ export async function POST(request: NextRequest) {
                 return await aiService.analyzeImage(imageBase64, currentProvider, analysisLanguage, excludeN5)
               }
             } else {
-              return await aiService.analyzeText(text!, currentProvider, analysisLanguage, excludeN5)
+              return await aiService.analyzeText(text!, currentProvider, analysisLanguage, excludeN5, mokuroBubble === true, neighbors)
             }
           },
           {

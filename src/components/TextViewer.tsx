@@ -4,8 +4,6 @@ import { useRef, useState } from 'react'
 import { useTranslationPreference, useWideReader } from './reader-preferences'
 import { CheckCircle2, FileText, Search } from 'lucide-react'
 import MokuroAnalysisPanel from '@/components/MokuroAnalysisPanel'
-import PredicateDetails from './PredicateDetails'
-import type { Predicate } from '@/lib/predicates'
 import { type AnalysisLanguage, type AnalysisResult, type SentenceAnalysis } from '@/lib/types'
 
 const UI_TEXT = {
@@ -55,7 +53,6 @@ export default function TextViewer({ analysisResult, language }: TextViewerProps
   const wide = useWideReader()
   const [showTranslation, toggleTranslation] = useTranslationPreference()
   const sentenceButtons = useRef(new Map<number, HTMLButtonElement>())
-  const [predicateCache] = useState(() => new Map<string, Predicate[]>())
   const navigate = (index: number) => {
     setSelectedIndex(index)
     requestAnimationFrame(() => {
@@ -70,7 +67,6 @@ export default function TextViewer({ analysisResult, language }: TextViewerProps
     : Math.min(selectedIndex, analysisResult.sentences.length - 1)
   const selectedSentence = effectiveSelectedIndex == null ? null : analysisResult.sentences[effectiveSelectedIndex] ?? null
   const selectedAnalysis = selectedSentence ? createSentenceAnalysisResult(selectedSentence, analysisResult) : null
-  const predicateKey = JSON.stringify([analysisResult.provider, language, selectedSentence?.sentence])
   const details = selectedSentence && selectedAnalysis && effectiveSelectedIndex !== null && (
     <div className="space-y-3 rounded-xl border border-white/10 bg-gray-950/40 p-3">
       {wide && <p lang="ja" className="whitespace-pre-wrap break-words font-japanese leading-relaxed text-white">{selectedSentence.sentence}</p>}
@@ -81,7 +77,6 @@ export default function TextViewer({ analysisResult, language }: TextViewerProps
           <button type="button" aria-expanded={showTranslation} className="rounded p-2 text-cyan-300" onClick={toggleTranslation}>{showTranslation ? t.hide : t.show}</button>
         )}
       </div>
-      <PredicateDetails key={predicateKey} cacheKey={predicateKey} cache={predicateCache} sentence={selectedSentence.sentence} provider={analysisResult.provider} language={language} />
       <MokuroAnalysisPanel analysisResult={selectedAnalysis} selectedText={selectedSentence.sentence} isAnalyzing={false} language={language} hideSelectedText showTranslation={showTranslation} />
     </div>
   )

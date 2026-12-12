@@ -9,6 +9,8 @@ const slowEndpoints = new Map<string, number>() // endpoint -> timestamp of last
 
 interface AnalysisRequest {
   predicateOnly?: boolean
+  neighbors?: string[]
+  mokuroBubble?: boolean
   targets?: string[]
   text?: string
   imageBase64?: string
@@ -102,7 +104,7 @@ export const handler: Handler = async (event: HandlerEvent, context: HandlerCont
   }
 
   try {
-    const { predicateOnly, targets, text, imageBase64, provider = 'openai', openaiFormatSettings, modelSettings, apiKeySettings, mangaMode = false, simpleAnalysisMode = false, readingMode = false, analysisLanguage = 'en', excludeN5 = false }: AnalysisRequest = JSON.parse(event.body || '{}')
+    const { neighbors, mokuroBubble, predicateOnly, targets, text, imageBase64, provider = 'openai', openaiFormatSettings, modelSettings, apiKeySettings, mangaMode = false, simpleAnalysisMode = false, readingMode = false, analysisLanguage = 'en', excludeN5 = false }: AnalysisRequest = JSON.parse(event.body || '{}')
 
     if (predicateOnly && (typeof text !== 'string' || !text.trim() || imageBase64 || (targets !== undefined && (!Array.isArray(targets) || !targets.length || targets.some(t => typeof t !== 'string' || !t.trim()))))) {
       return { statusCode: 400, headers, body: JSON.stringify({ error: 'Expected sentence text' }) }
@@ -284,7 +286,7 @@ export const handler: Handler = async (event: HandlerEvent, context: HandlerCont
             result = await runProvider('analyzeImage', () => aiService.analyzeImage(imageBase64, currentProvider, analysisLanguage, excludeN5))
           }
         } else {
-          result = await runProvider('analyzeText', () => aiService.analyzeText(text!, currentProvider, analysisLanguage, excludeN5))
+          result = await runProvider('analyzeText', () => aiService.analyzeText(text!, currentProvider, analysisLanguage, excludeN5, mokuroBubble === true, neighbors))
         }
         
         console.log(`✅ Success with provider: ${currentProvider} (took ${Date.now() - startTime}ms)`)
