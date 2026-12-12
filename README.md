@@ -6,7 +6,7 @@ A Next.js application for learning Japanese from manga pages, PDF-derived Mokuro
 
 - **Image Analyzer**: Upload a manga image and let the app choose the best analysis path automatically.
 - **Single-page image pipeline**: Sentence-location detection first, then full-page OCR and analysis as the fallback.
-- **Mokuro Reader**: Load a Mokuro output directory directly in the browser, including the `.mokuro` file and page images.
+- **Mokuro Reader**: Open a single Mokuro output directory or ZIP file and export a portable study ZIP.
 - **Clean Mokuro overlays**: OCR text is not rendered over the image. Clickable boxes stay on the page image and analysis appears in the side panel.
 - **Batch page analysis**: Analyze every text block on the current Mokuro page in one action.
 - **Persistent Mokuro cache**: Saves analysis by page in `mokuro-analysis-cache/` when the selected directory is writable, with a localStorage fallback.
@@ -54,6 +54,26 @@ The reader will:
 - Run `npm run check:mokuro -- /path/to/book` for a read-only check of page JSON files. It counts a text block as covered if any language/provider has a structurally valid matching analysis. Nonzero exit indicates rejected entries, read errors or missing text blocks. It does not check browser storage or translation accuracy.
 - Store new results in `mokuro-analysis-cache/page-*.json`. Legacy predicate supplements use `predicates-*.json`; older single-file caches remain readable.
 
+### Portable study books
+
+Choose **Open ZIP** for a Colab archive or a previously exported `.mangajp.zip`. Keep a single book per archive; a wrapping folder is fine. The reader inflates each page image on demand. ZIPs default to **Cached notes only**: opening a bubble makes no analysis request, and notes in the selected language can come from either provider. This does not disable explicit model actions, nor does it install the app for offline use. Turn off cached-only mode under **More** to restore automatic analysis.
+
+**More → Export study ZIP** includes the matched page images, OCR, valid in-memory page results (including browser changes), and validated legacy predicate supplements merged into their sentences. It does not export personal progress, saved cards, API settings or raw OCR intermediates. The original ZIP is not modified. Export again after making changes. `manifest.json` lists model/version metadata where available. `quality-report.json` lists 1-based missing blocks (no valid notes in any language), and counts missing predicate rows per page. An incomplete book is still readable. All page images must be present to export. Archives must be unencrypted, with at most 12,000 entries, 64 MiB per relevant entry and 128 MiB of OCR and cache metadata combined.
+
+### Resumable book analysis
+
+From the project root, use an **unpacked**, single-volume directory. No browser or running Next.js server is needed. Preview is read-only. Only `--run` sends OCR text and nearby context to the configured provider and writes page caches; paid calls, including retries, may apply.
+
+```bash
+npm run analyze-book -- /path/to/book
+npm run analyze-book -- /path/to/book --pages 24-38 --limit 3 --run
+npm run analyze-book -- /path/to/book --run
+```
+
+- Default: Chinese, `openai-format`, two concurrent requests. Options: `--language en`, `--provider openai`, `--concurrency 1` through `4`, `--pages N` or `N-M`, and `--limit N` pending blocks. The limit is not a token or billing cap.
+- Normal runs fill missing or misaligned dialogue. Add `--refresh` to **also** upgrade older analyses. Model-only changes do not invalidate a prompt revision. Preview with the same flags before adding `--run`.
+- Each successful bubble is checkpointed via a temporary file and rename. Ctrl+C stops scheduling; rerun to resume. The command reports failures, exits nonzero on incomplete runs and stops if a whole page of requests fails. Do not write to the same directory concurrently from the reader or another job. Reimport the directory to see updates and export the learning pack.
+
 ## PDF to Mokuro Conversion
 
 This repo includes a helper script for running Mokuro remotely on Google Colab:
@@ -85,11 +105,11 @@ The output zip contains:
 _ocr/<volume>/*.json
 ```
 
-Unzip the archive and select the output directory in `Mokuro Reader`.
+Open the archive directly in `Mokuro Reader`, or unpack it to use the resumable CLI and directory write-back.
 
 ## AI Provider Configuration
 
-At least one provider must be configured.
+Configure a provider for new analyses. Reading existing ZIP notes does not require an AI key.
 
 ### OpenAI
 

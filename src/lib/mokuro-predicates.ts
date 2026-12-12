@@ -55,5 +55,19 @@ export function createPredicatePages(storage: Storage) {
     pending.set(page, task)
     try { return await task } finally { if (pending.get(page) === task) pending.delete(page) }
   }
-  return { fill }
+  // Export reads only previously saved rows. Never start an analysis while packing.
+  async function snapshot(page: number) {
+    await pending.get(page)
+    const loaded = pages.get(page)
+    if (loaded) return loaded
+    const raw = await storage.read(page)
+    return raw ? JSON.parse(raw) as Page : {}
+  }
+  async function lookup(page: number, block: number, bubble: string, sentence: string, provider: AIProvider, language: AnalysisLanguage) {
+    const data = await snapshot(page)
+    const entry = data[`${provider}:${language}:${block}`]
+    if (entry?.bubble !== bubble || !entry.sentences?.[sentence]) return undefined
+    return readPredicates(entry.sentences[sentence], sentence)
+  }
+  return { fill, snapshot, lookup }
 }

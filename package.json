@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
+    "analyze-book": "tsx scripts/analyze-book.ts",
     "check:mokuro": "tsx scripts/check-mokuro.ts",
     "dev": "next dev --webpack",
     "build": "next build --webpack",
@@ -20,6 +21,7 @@
     "@types/node": "^24.10.1",
     "@types/react": "^19.2.7",
     "@types/react-dom": "^19.2.3",
+    "@zip.js/zip.js": "^2.25.1",
     "autoprefixer": "^10.4.0",
     "axios": "^1.6.0",
     "framer-motion": "^12.23.25",

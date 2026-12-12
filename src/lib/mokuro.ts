@@ -488,3 +488,9 @@ export function shouldAnalyze(entry: Pick<AnalysisResult, 'analysisVersion'> | u
 }
 
 export const firstDialogue = (choices: string[]) => Math.max(0, choices.findIndex(hasDialogue))
+
+export function readCachedNotes(cache: Record<string, AnalysisResult>, key: string, cacheOnly: boolean) {
+  if (cache[key] || !cacheOnly) return cache[key]
+  const [provider, ...rest] = key.split(':')
+  return cache[[provider === 'openai' ? 'openai-format' : 'openai', ...rest].join(':')]
+}

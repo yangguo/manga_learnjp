@@ -62,9 +62,10 @@ import {
   parseMokuroPageAnalysisCacheContent,
   planMokuroDirectoryImport,
   serializeMokuroPageAnalysisCache,
-  shouldStopMokuroRangeAfterPageAnalysis,
-  type MokuroImageCandidate
+  readCachedNotes,
+  shouldStopMokuroRangeAfterPageAnalysis
 } from '@/lib/mokuro'
+import type { BookFile } from '@/lib/mokuro-archive'
 import { useAIProviderStore } from '@/lib/store'
 import type { AnalysisLanguage, AnalysisResult, MokuroBlock, MokuroFile, MokuroPage } from '@/lib/types'
 
@@ -99,17 +100,6 @@ type BrowserFileSystemHandle = BrowserFileSystemFileHandle | BrowserFileSystemDi
 
 interface WindowWithDirectoryPicker extends Window {
   showDirectoryPicker?: (options?: { mode?: 'read' | 'readwrite' }) => Promise<BrowserFileSystemDirectoryHandle>
-}
-
-interface MokuroImportedFile extends MokuroImageCandidate {
-  file: File
-  webkitRelativePath?: string
-}
-
-interface MokuroImageWithUrl extends MokuroImportedFile {
-  url: string
-  size: number
-  type: string
 }
 
 interface SelectedMokuroBlock {
@@ -150,7 +140,7 @@ const ANALYSIS_PANEL_SCROLL_STEP_PX = 160
 const UI_TEXT = {
   zh: {
     title: 'Mokuro Reader',
-    subtitle: '选择 Mokuro 输出目录，点击文字框查看语法和词汇解析。',
+    subtitle: '打开 ZIP 或单本漫画目录，点击气泡查看译文与解析。',
     selectedText: '选中文本',
     reanalyze: '重新分析',
     analyzing: '分析中...',
@@ -175,8 +165,8 @@ const UI_TEXT = {
     emptyBlocks: '这一页没有 OCR 文本块。',
     noImageTitle: '没有匹配到页面图片',
     noImageBody: '目录中需要包含 Mokuro 引用的图片文件：',
-    loadStartTitle: '选择 Mokuro 输出目录开始',
-    loadStartBody: `目录中应包含 .mokuro 文件和页面图片。分析结果会写入 ${DIRECTORY_CACHE_DISPLAY_PATH}。`,
+    loadStartTitle: '打开漫画开始阅读',
+    loadStartBody: 'ZIP 无需解压，默认只读缓存。也可选择包含 .mokuro 和页面图片的目录。',
     noText: '这个文本块没有内容。',
     savedDirectory: '已保存到目录缓存文件',
     savedBrowser: '已保存到浏览器本地缓存',
@@ -207,7 +197,7 @@ const UI_TEXT = {
   },
   en: {
     title: 'Mokuro Reader',
-    subtitle: 'Choose a Mokuro output directory, then click a text box for grammar and vocabulary analysis.',
+    subtitle: 'Open a ZIP or a single book folder. Tap a bubble for translation and notes.',
     selectedText: 'Selected text',
     reanalyze: 'Reanalyze',
     analyzing: 'Analyzing...',
@@ -232,8 +222,8 @@ const UI_TEXT = {
     emptyBlocks: 'This page has no OCR blocks.',
     noImageTitle: 'No matching page image',
     noImageBody: 'The folder needs to include the image referenced by Mokuro:',
-    loadStartTitle: 'Choose a Mokuro output folder to start',
-    loadStartBody: `The folder should include the .mokuro file and page images. Results are saved to ${DIRECTORY_CACHE_DISPLAY_PATH}.`,
+    loadStartTitle: 'Open a book to start reading',
+    loadStartBody: 'ZIPs open in cached-only mode. You can also choose a folder containing the .mokuro file and page images.',
     noText: 'This text block has no text.',
     savedDirectory: 'Saved to the folder cache file',
     savedBrowser: 'Saved to browser local cache',
@@ -264,10 +254,6 @@ const UI_TEXT = {
   }
 } satisfies Record<AnalysisLanguage, Record<string, string>>
 
-const isImageFile = (file: File): boolean => {
-  return file.type.startsWith('image/') || /\.(png|jpe?g|webp|bmp)$/i.test(file.name)
-}
-
 const getBlockStyle = (block: MokuroBlock, page: MokuroPage): CSSProperties => {
   const [left, top, right, bottom] = block.box
   const width = Math.max(0, right - left)
@@ -295,30 +281,21 @@ const isAbortError = (error: unknown): boolean => {
   return error instanceof DOMException && error.name === 'AbortError'
 }
 
-const createImportedFile = (file: File, relativePath?: string): MokuroImportedFile => {
+const createImportedFile = (file: File, relativePath?: string): BookFile => {
   const fileWithRelativePath = file as File & { webkitRelativePath?: string }
 
   return {
-    file,
+    read: async () => file,
     name: file.name,
     webkitRelativePath: relativePath || fileWithRelativePath.webkitRelativePath || file.name
-  }
-}
-
-const createImageWithUrl = (importedFile: MokuroImportedFile): MokuroImageWithUrl => {
-  return {
-    ...importedFile,
-    url: URL.createObjectURL(importedFile.file),
-    size: importedFile.file.size,
-    type: importedFile.file.type
   }
 }
 
 const collectDirectoryFiles = async (
   directoryHandle: BrowserFileSystemDirectoryHandle,
   prefix = ''
-): Promise<MokuroImportedFile[]> => {
-  const files: MokuroImportedFile[] = []
+): Promise<BookFile[]> => {
+  const files: BookFile[] = []
 
   for await (const entry of directoryHandle.values()) {
     const relativePath = prefix ? `${prefix}/${entry.name}` : entry.name
@@ -390,7 +367,7 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
   const [mokuroFile, setMokuroFile] = useState<MokuroFile | null>(null)
   const [mokuroName, setMokuroName] = useState<string | null>(null)
   const [directoryName, setDirectoryName] = useState<string | null>(null)
-  const [imageFiles, setImageFiles] = useState<MokuroImageWithUrl[]>([])
+  const [imageFiles, setImageFiles] = useState<BookFile[]>([])
   const [currentPageIndex, setCurrentPageIndex] = useState(0)
   const [selectedBlock, setSelectedBlock] = useState<SelectedMokuroBlock | null>(null)
   const [analysisCache, setAnalysisCache] = useState<Record<string, AnalysisResult>>({})
@@ -416,6 +393,9 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
   const [cacheStorageMode, setCacheStorageMode] = useState<CacheStorageMode>('browser')
   const [cacheStatus, setCacheStatus] = useState<string>(UI_TEXT.zh.noCache)
   const [error, setError] = useState<string | null>(null)
+  const zipInputRef = useRef<HTMLInputElement | null>(null)
+  const [archiveStatus, setArchiveStatus] = useState('')
+  const [cacheOnly, setCacheOnly] = useState(false)
   const directoryInputRef = useRef<HTMLInputElement | null>(null)
   const bookVersion = useRef(0)
   const [queueWrite] = useState(queuePageWrites)
@@ -472,16 +452,27 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
     })
   }
 
-  useEffect(() => {
-    return () => {
-      imageFiles.forEach(image => URL.revokeObjectURL(image.url))
-    }
-  }, [imageFiles])
-
   const imageLookup = useMemo(() => createMokuroImageLookup(imageFiles), [imageFiles])
 
   const currentPage = mokuroFile?.pages[currentPageIndex] ?? null
   const currentImage = currentPage ? findMokuroPageImageFile(currentPage, imageLookup) : null
+  const [loadedImage, setLoadedImage] = useState<{ image: BookFile; url: string } | null>(null)
+  useEffect(() => {
+    if (!currentImage) return
+    let disposed = false
+    let url: string | undefined
+    currentImage.read().then(blob => {
+      if (disposed) return
+      url = URL.createObjectURL(blob)
+      setLoadedImage({ image: currentImage, url })
+    }).catch(() => {
+      if (!disposed) setError('无法读取图片 / Cannot load image: ' + currentImage.name)
+    })
+    return () => {
+      disposed = true
+      if (url) URL.revokeObjectURL(url)
+    }
+  }, [currentImage])
   const pageCount = mokuroFile?.pages.length ?? 0
   const matchedPageCount = useMemo(() => {
     if (!mokuroFile) return 0
@@ -606,7 +597,8 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
   }, [analysisLanguage, mokuroFile, mokuroProgressKey, queueWrite])
 
   const selectedKey = selectedBlock ? getCacheKey(selectedBlock) : null
-  const activeAnalysis = selectedKey ? analysisCache[selectedKey] : null
+  const notesFor = (key: string) => readCachedNotes(analysisCache, key, cacheOnly)
+  const activeAnalysis = selectedKey ? notesFor(selectedKey) : null
   const isAnalyzing = !!selectedKey && pendingKey === selectedKey
 
   // Reset the analysis panel scroll when the selected block or its analysis
@@ -617,17 +609,15 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
   }, [selectedBlock, activeAnalysis, isAnalyzing])
 
   const importDirectoryFiles = async (
-    files: MokuroImportedFile[],
+    files: BookFile[],
     selectedDirectoryName: string,
     storageMode: CacheStorageMode,
-    bookDirectory: BrowserFileSystemDirectoryHandle | null = null
+    bookDirectory: BrowserFileSystemDirectoryHandle | null = null,
+    archive = false
   ) => {
     const plan = planMokuroDirectoryImport(files)
     if (batchAbortControllerRef.current) throw new Error('请先结束批处理 / Finish batch first')
-    const parsedMokuro = parseMokuroFileContent(await plan.mokuroFile.file.text())
-    const loadedImages = plan.imageFiles
-      .filter(importedFile => isImageFile(importedFile.file))
-      .map(createImageWithUrl)
+    const parsedMokuro = parseMokuroFileContent(await (await plan.mokuroFile.read()).text())
     let loadedCache: Record<string, AnalysisResult> = {}
     let errors = 0
     let rejected = 0
@@ -636,7 +626,7 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
 
     for (const cachePageFile of plan.cachePageFiles) {
       try {
-        const parsed = parseMokuroPageAnalysisCacheContent(await cachePageFile.file.text())
+        const parsed = parseMokuroPageAnalysisCacheContent(await (await cachePageFile.read()).text())
         if (!parsedMokuro.pages[parsed.pageIndex] || Number(cachePageFile.name.slice(5,-5)) !== parsed.pageIndex + 1) {
           throw new Error('Page index mismatch')
         }
@@ -656,13 +646,13 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
 
     if (plan.legacyCacheFile) {
       try {
-        const legacy = parseMokuroAnalysisCacheContent(await plan.legacyCacheFile.file.text())
+        const legacy = parseMokuroAnalysisCacheContent(await (await plan.legacyCacheFile.read()).text())
         loadedCache = { ...legacy.analyses, ...loadedCache }
       } catch (cacheError) {
         errors++
         console.warn('Failed to parse legacy Mokuro analysis cache:', cacheError)
       }
-    } else if (storageMode === 'browser') {
+    } else if (!archive && storageMode === 'browser') {
       const browserCache = window.localStorage.getItem(getBrowserCacheKey(plan.mokuroFile.name))
       if (browserCache) {
         try {
@@ -717,14 +707,13 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
     ])
     loadedCache = calibrateAnalysisRecord(loadedCache, loadResult, grammarLoadResult)
     if (batchAbortControllerRef.current) {
-      loadedImages.forEach(image => URL.revokeObjectURL(image.url))
       throw new Error('请先结束批处理 / Finish batch first')
     }
     bookVersion.current++
     directoryHandleRef.current = bookDirectory
     setPendingKey(null)
     setQuality({ rejected, errors, pages: Array.from(affected).sort((a,b) => a-b).join(', ') })
-    const importedPages = new Map(files.filter(f => /(?:^|\/)mokuro-analysis-cache\/predicates-\d+\.json$/.test(f.webkitRelativePath ?? '')).map(f => [f.name, f.file]))
+    const importedPages = new Map(files.filter(f => /(?:^|\/)mokuro-analysis-cache\/predicates-\d+\.json$/.test(f.webkitRelativePath ?? '')).map(f => [f.name, f]))
     const localKey = (page: number) => `${progressKey}:${predicatePageName(page)}`
     setSupplement(null)
     predicatePages.current = createPredicatePages({
@@ -732,7 +721,7 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
         const file = importedPages.get(predicatePageName(page))
         let local: string | null = null
         try { local = localStorage.getItem(localKey(page)) } catch { /* Read the directory instead. */ }
-        return local || (file ? await file.text() : null)
+        return local || (file ? await (await file.read()).text() : null)
       },
       write: async (page, content) => {
         if (bookDirectory) {
@@ -763,13 +752,14 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
     const restoredText = restoredBlock ? getMokuroBlockText(restoredBlock) : ''
 
     // Keep the original legacy file as a backup. New page files supersede it.
+    setLoadedImage(null)
     setMokuroFile(parsedMokuro)
     onBookOpen(true)
     setMoreOpen(false)
     requestAnimationFrame(() => window.scrollTo({ top: 0, behavior: 'instant' }))
     setMokuroName(plan.mokuroFile.name)
     setDirectoryName(selectedDirectoryName)
-    setImageFiles(loadedImages)
+    setImageFiles(plan.imageFiles)
     setCurrentPageIndex(restoredProgress.pageIndex)
     setSelectedBlock(restoredText
       ? {
@@ -786,10 +776,48 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
     setBatchFailures([])
     setBatchRangeFrom('1')
     setBatchRangeTo(String(parsedMokuro.pages.length))
+    setCacheOnly(archive)
     setCacheStorageMode(storageMode)
     setCacheStatus(Object.keys(loadedCache).length > 0 ? UI_TEXT[analysisLanguage].loadedCache : UI_TEXT[analysisLanguage].noCache)
     setError(null)
-    toast.success(`${UI_TEXT[analysisLanguage].loadedDirectory}: ${parsedMokuro.pages.length} pages`)
+    if (!archive) toast.success(`${UI_TEXT[analysisLanguage].loadedDirectory}: ${parsedMokuro.pages.length} pages`)
+  }
+
+  const openZip = async (event: ChangeEvent<HTMLInputElement>) => {
+    const zip = event.target.files?.[0]
+    event.target.value = ''
+    if (!zip) return
+    setArchiveStatus(zh ? '正在打开 ZIP…' : 'Opening ZIP…')
+    try {
+      const { openArchive } = await import('@/lib/mokuro-archive')
+      const files = await openArchive(zip)
+      await importDirectoryFiles(files, zip.name, 'browser', null, true)
+      toast(zh ? '仅查看缓存，不自动调用模型。可在「更多」中切换。' : 'Cached notes only. Change this under More.')
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Cannot open ZIP')
+    } finally {
+      setArchiveStatus('')
+    }
+  }
+
+  const downloadBook = async () => {
+    if (!mokuroFile) return
+    const label = zh ? '打包中' : 'Packing'
+    setArchiveStatus(label)
+    try {
+      const { exportArchive } = await import('@/lib/mokuro-archive')
+      const blob = await exportArchive(mokuroFile, imageFiles, analysisCache, predicatePages.current ?? undefined,
+        page => setArchiveStatus(`${label} ${page}/${pageCount}`))
+      const link = document.createElement('a')
+      link.href = URL.createObjectURL(blob)
+      link.download = (mokuroFile.title || mokuroName || 'book').replace(/[^一-鿿ぁ-ヿ\w. -]/g, '_').slice(0, 100) + '.mangajp.zip'
+      link.click()
+      window.setTimeout(() => URL.revokeObjectURL(link.href), 60000)
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Cannot export ZIP')
+    } finally {
+      setArchiveStatus('')
+    }
   }
 
   const handleChooseDirectory = async () => {
@@ -862,6 +890,7 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
     // speech but has no Japanese voice, hint once that a voice pack is needed.
     speakSelection(selection.text)
 
+    if (archiveStatus || isBatchAnalyzing || (!force && cacheOnly)) return
     if (!force && !hasDialogue(selection.text)) return
     if (cached && !force) {
       return
@@ -1026,7 +1055,7 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
   }
 
   const analyzeCurrentPage = async () => {
-    if (!currentPage || currentBlocks.length === 0 || isBatchAnalyzing) return
+    if (archiveStatus || !currentPage || currentBlocks.length === 0 || isBatchAnalyzing) return
 
     const blocksToAnalyze = currentBlocks.filter(block => hasDialogue(block.text))
 
@@ -1078,7 +1107,7 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
   }
 
   const analyzePageRange = async (mode: 'missing' | 'older' | 'predicates' = 'missing') => {
-    if (!mokuroFile || isBatchAnalyzing) return
+    if (archiveStatus || !mokuroFile || isBatchAnalyzing) return
 
     const range = clampPageRange(
       Number(batchRangeFrom),
@@ -1268,6 +1297,9 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
     bookVersion.current++
     directoryHandleRef.current = null
     setMokuroFile(null)
+    setCacheOnly(false)
+    setLoadedImage(null)
+    predicatePages.current = null
     onBookOpen(false)
     setMoreOpen(false)
     setMokuroName(null)
@@ -1287,11 +1319,11 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
   }
 
   const dialogueBlocks = currentBlocks.filter(block => hasDialogue(block.text))
-  const analyzedCountForCurrentPage = dialogueBlocks.filter(block => analysisCache[getCacheKey({
+  const analyzedCountForCurrentPage = dialogueBlocks.filter(block => notesFor(getCacheKey({
     pageIndex: currentPageIndex,
     blockIndex: block.blockIndex,
     text: block.text
-  })]).length
+  }))).length
 
   const zh = analysisLanguage === 'zh'
   const sentences = activeAnalysis?.sentences ?? []
@@ -1305,6 +1337,8 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
     grammar: original.grammar.filter(note => note.jlpt?.level !== 'N5')
   }
   const supplementKey = JSON.stringify([mokuroProgressKey, selectedKey, selectedBlock?.text, text])
+  const noteProvider = cacheOnly && selectedKey && !analysisCache[selectedKey]
+    ? (selectedProvider === 'openai' ? 'openai-format' : 'openai') : selectedProvider
   const needsSupplement = !!row && hasDialogue(text) && row.predicates === undefined && showTranslation && (wide || sheetOpen) && !isAnalyzing
   const currentSupplement = supplement?.key === supplementKey ? supplement : null
   useEffect(() => {
@@ -1313,15 +1347,18 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
     const controller = new AbortController()
     const { signal } = controller
     const { pageIndex, blockIndex, text: bubble } = selectedBlock
-    store.fill(pageIndex, blockIndex, bubble, [text], selectedProvider, analysisLanguage, signal)
-      .then(({ rows }) => {
-        if (!signal.aborted) setSupplement({ key: supplementKey, predicates: rows[0] })
+    const request = cacheOnly
+      ? store.lookup(pageIndex, blockIndex, bubble, text, noteProvider, analysisLanguage)
+      : store.fill(pageIndex, blockIndex, bubble, [text], noteProvider, analysisLanguage, signal).then(({ rows }) => rows[0])
+    request
+      .then(predicates => {
+        if (!signal.aborted) setSupplement({ key: supplementKey, predicates })
       })
       .catch(() => {
         if (!signal.aborted) setSupplement({ key: supplementKey, failed: true })
       })
     return () => controller.abort()
-  }, [needsSupplement, selectedBlock, text, selectedProvider, analysisLanguage, supplementKey])
+  }, [needsSupplement, selectedBlock, text, noteProvider, analysisLanguage, supplementKey, cacheOnly])
   const sentence = needsSupplement && currentSupplement?.predicates
     ? { ...row, predicates: currentSupplement.predicates }
     : row
@@ -1398,13 +1435,15 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
           {scoped && <button type="button" aria-controls="mokuro-sentence-notes" aria-expanded={showTranslation} onClick={toggleTranslation} className="py-2 text-cyan-300">
             {showTranslation ? (zh ? '收起译文与解析' : 'Hide translation and notes') : (zh ? '显示译文与解析' : 'Show translation and notes')}
           </button>}
-          <button type="button" disabled={isAnalyzing || isBatchAnalyzing} onClick={() => void analyzeSelection(selectedBlock, true)} className="py-2 text-gray-400">
-            {isAnalyzing ? t.analyzing : t.reanalyze}
+          <button type="button" disabled={!!archiveStatus || isAnalyzing || isBatchAnalyzing} onClick={() => void analyzeSelection(selectedBlock, true)} className="py-2 text-gray-400">
+            {isAnalyzing ? t.analyzing : !scoped && cacheOnly ? (zh ? '调用模型分析' : 'Analyze with AI') : t.reanalyze}
           </button>
         </div>
         <div id="mokuro-sentence-notes" hidden={!!scoped && !isAnalyzing && !showTranslation} className="mb-2">
-          <MokuroAnalysisPanel analysisResult={scoped} isAnalyzing={isAnalyzing} selectedText={text} language={analysisLanguage} hideSelectedText compact highlightStyles={styles} />
-          {needsSupplement && !sentence.predicates && <p role="status" className="mt-1 text-xs text-gray-400">
+          {!scoped && cacheOnly && !isAnalyzing ? <p className="text-sm text-gray-400">
+            {zh ? '没有已保存的解析' : 'No cached notes'}
+          </p> : <MokuroAnalysisPanel analysisResult={scoped} isAnalyzing={isAnalyzing} selectedText={text} language={analysisLanguage} hideSelectedText compact highlightStyles={styles} />}
+          {!cacheOnly && needsSupplement && !sentence.predicates && <p role="status" className="mt-1 text-xs text-gray-400">
             {currentSupplement?.failed
               ? (zh ? '活用补充失败，重新展开解析可重试。' : 'Could not load conjugations. Reopen notes to retry.')
               : (zh ? '正在补充活用…' : 'Loading conjugations…')}
@@ -1450,10 +1489,20 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
             </div>
           </div>
 
-          <div className="flex flex-col gap-2 sm:flex-row">
+          <div className="flex flex-wrap gap-2">
+            <input type="file" id="mokuro-zip" accept=".zip,application/zip" hidden ref={zipInputRef} onChange={openZip} />
+            <button type="button" onClick={() => zipInputRef.current?.click()} disabled={!!archiveStatus || isBatchAnalyzing || !!pendingKey}
+              className="rounded-lg bg-cyan-500/20 px-3 py-2 text-sm font-medium text-cyan-100 disabled:opacity-40">
+              {zh ? '打开 ZIP' : 'Open ZIP'}
+            </button>
+            {mokuroFile && <button type="button" onClick={downloadBook}
+              disabled={!!archiveStatus || isBatchAnalyzing || !!pendingKey || matchedPageCount !== pageCount}
+              className="rounded-lg border border-cyan-300/30 px-3 py-2 text-sm text-cyan-100 disabled:opacity-40">
+              {zh ? '导出学习包' : 'Export study ZIP'}
+            </button>}
             <button
               onClick={handleChooseDirectory}
-              disabled={isBatchAnalyzing}
+              disabled={!!archiveStatus || isBatchAnalyzing || !!pendingKey}
               className="inline-flex items-center justify-center gap-2 rounded-lg bg-amber-500/20 px-3 py-2 text-sm font-medium text-amber-100 transition-colors hover:bg-amber-500/30"
             >
               <FolderOpen size={16} />
@@ -1461,7 +1510,7 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
             </button>
             <button
               onClick={resetReader}
-              disabled={isBatchAnalyzing || (!mokuroFile && imageFiles.length === 0)}
+              disabled={!!archiveStatus || isBatchAnalyzing || (!mokuroFile && imageFiles.length === 0)}
               className="inline-flex items-center justify-center gap-2 rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-sm font-medium text-gray-200 transition-colors hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-50"
             >
               <Trash2 size={16} />
@@ -1483,6 +1532,11 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
         />
 
         <div className="mt-5 flex flex-col gap-3">
+          {archiveStatus && <p role="status" className="text-sm text-cyan-200">{archiveStatus}</p>}
+          {mokuroFile && <label className="flex items-center gap-2 text-sm text-gray-200">
+            <input type="checkbox" checked={cacheOnly} onChange={e => setCacheOnly(e.target.checked)} />
+            {zh ? '只读缓存（点击气泡不自动调用模型）' : 'Cached notes only (no automatic analysis)'}
+          </label>}
           {/* Settings: explanation language + TTS voice */}
           <div className="flex flex-wrap items-center gap-3">
             <div className="inline-flex items-center gap-2 rounded-lg border border-white/10 bg-gray-950/40 p-1">
@@ -1533,7 +1587,7 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
               <button
                 type="button"
                 onClick={() => void analyzeCurrentPage()}
-                disabled={isBatchAnalyzing || currentBlocks.length === 0}
+                disabled={!!archiveStatus || isBatchAnalyzing || currentBlocks.length === 0}
                 className="inline-flex items-center justify-center gap-2 rounded-lg bg-purple-500/20 px-3 py-2 text-sm font-medium text-purple-100 transition-colors hover:bg-purple-500/30 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {isBatchAnalyzing ? <Loader2 size={16} className="animate-spin" /> : <Zap size={16} />}
@@ -1566,16 +1620,16 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
                 <button
                   type="button"
                   onClick={() => void analyzePageRange()}
-                  disabled={isBatchAnalyzing || Number(batchRangeFrom) > Number(batchRangeTo)}
+                  disabled={!!archiveStatus || isBatchAnalyzing || Number(batchRangeFrom) > Number(batchRangeTo)}
                   className="inline-flex items-center justify-center gap-1.5 rounded-md bg-purple-500/20 px-2.5 py-1.5 text-sm font-medium text-purple-100 transition-colors hover:bg-purple-500/30 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {isBatchAnalyzing ? <Loader2 size={14} className="animate-spin" /> : null}
                   {t.analyzeRange}
                 </button>
-                <button type="button" disabled={isBatchAnalyzing || Number(batchRangeFrom) > Number(batchRangeTo)}
+                <button type="button" disabled={!!archiveStatus || isBatchAnalyzing || Number(batchRangeFrom) > Number(batchRangeTo)}
                   className="rounded-md border border-purple-400/40 px-2 py-1.5 text-sm text-purple-100 disabled:opacity-40"
                   onClick={() => void analyzePageRange('predicates')}>{zh ? '补全范围内谓语' : 'Fill missing predicates'}</button>
-                <button type="button" disabled={isBatchAnalyzing || !refreshRange?.count}
+                <button type="button" disabled={!!archiveStatus || isBatchAnalyzing || !refreshRange?.count}
                   className="rounded-md border border-amber-400/40 px-2 py-1.5 text-sm text-amber-100 disabled:opacity-40"
                   onClick={() => void analyzePageRange('older')}>
                   {zh ? '更新旧版解析' : 'Refresh older notes'} ({isBatchAnalyzing ? '…' : refreshRange?.count ?? 0})
@@ -1712,7 +1766,8 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
                   style={{ maxWidth: currentPage.img_width }}
                 >
                   <img
-                    src={currentImage.url}
+                    src={currentImage === loadedImage?.image ? loadedImage.url : undefined}
+                    style={{ aspectRatio: `${currentPage.img_width} / ${currentPage.img_height}` }}
                     alt={`Mokuro page ${currentPageIndex + 1}`}
                     className="block h-auto w-full select-none"
                   />
@@ -1720,7 +1775,7 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
                     {currentBlocks.map(({ block, blockIndex, text }) => {
                       const selection = { pageIndex: currentPageIndex, blockIndex, text }
                       const selected = selectedBlock?.pageIndex === currentPageIndex && selectedBlock.blockIndex === blockIndex
-                      const analyzed = Boolean(analysisCache[getCacheKey(selection)])
+                      const analyzed = Boolean(notesFor(getCacheKey(selection)))
 
                       return (
                         <button
@@ -1773,7 +1828,7 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
                     {currentBlocks.map(({ blockIndex, text }) => {
                       const selection = { pageIndex: currentPageIndex, blockIndex, text }
                       const selected = selectedBlock?.pageIndex === currentPageIndex && selectedBlock.blockIndex === blockIndex
-                      const analyzed = Boolean(analysisCache[getCacheKey(selection)])
+                      const analyzed = Boolean(notesFor(getCacheKey(selection)))
 
                       return (
                         <button

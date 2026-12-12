@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { planMokuroDirectoryImport, matchesBubble, nearbyText, queuePageWrites, parseMokuroPageAnalysisCacheContent, pageSnapshot, firstDialogue, shouldAnalyze } from './mokuro'
+import { planMokuroDirectoryImport, readCachedNotes, matchesBubble, nearbyText, queuePageWrites, parseMokuroPageAnalysisCacheContent, pageSnapshot, firstDialogue, shouldAnalyze } from './mokuro'
 import { getSentenceHighlights } from './sentence-highlights'
 import type { SentenceAnalysis, MokuroPage, AnalysisResult } from './types'
 
@@ -70,4 +70,13 @@ it('refreshes only older analyses, never gaps, current or future versions', () =
 it('opens dialogue after punctuation without removing the punctuation choice', () => {
   expect(firstDialogue(['．．．！？','何してる？'])).toBe(1)
   expect(firstDialogue(['！？'])).toBe(0)
+})
+
+it('can read a portable note from another provider, never from a different language or in write mode', () => {
+  const other = { translation: '你好' } as AnalysisResult
+  const cache = { 'openai-format:zh:1:2': other }
+  expect(readCachedNotes(cache, 'openai:zh:1:2', true)).toBe(other)
+  expect(readCachedNotes(cache, 'openai:en:1:2', true)).toBeUndefined()
+  expect(readCachedNotes(cache, 'openai:zh:1:2', false)).toBeUndefined()
+  expect(readCachedNotes(cache, 'openai-format:zh:1:2', false)).toBe(other)
 })

@@ -48,3 +48,12 @@ it('reopens a saved page, requests only missing sentences with full context, and
   expect(calls.map(c => [c.text, c.targets])).toEqual([[bubble, ['ロバート？']], [bubble, ['ねえ聞いてる']]])
   expect(Array.from(files.keys())).toEqual([23])
 })
+
+it('reads a standalone predicate without requests, ignoring another bubble at the same index', async () => {
+  const store = createPredicatePages({
+    read: async () => JSON.stringify({ 'openai:zh:0': { bubble:'見た。', sentences:{ '見た。':[] } } }),
+    write: async () => { throw Error('unexpected write') }
+  })
+  expect(await store.lookup(0, 0, '見た。', '見た。', 'openai', 'zh')).toEqual([])
+  expect(await store.lookup(0, 0, 'また見た。', '見た。', 'openai', 'zh')).toBeUndefined()
+})
