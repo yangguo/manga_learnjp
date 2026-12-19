@@ -41,12 +41,13 @@
     "zustand": "^4.4.0"
   },
   "devDependencies": {
-    "sharp": "0.34.5",
     "@netlify/plugin-nextjs": "^5.14.3",
     "baseline-browser-mapping": "^2.10.42",
     "csv-parse": "^7.0.1",
     "eslint": "^9.39.1",
     "eslint-config-next": "^16.0.7",
+    "fake-indexeddb": "^6.2.9",
+    "sharp": "0.34.5",
     "tsx": "^4.23.0",
     "vitest": "^4.1.9",
     "word-extractor": "1.0.4"

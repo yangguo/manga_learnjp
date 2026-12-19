@@ -66,6 +66,9 @@ import {
   shouldStopMokuroRangeAfterPageAnalysis
 } from '@/lib/mokuro'
 import type { BookFile } from '@/lib/mokuro-archive'
+import { browserLibrary, prepareLibraryBook, storedFiles, type LibraryBook, type LibraryMeta } from '@/lib/mokuro-library'
+import { mergeShelfPage, mergePersistablePage, mergePredicatePage } from '@/lib/mokuro-library-merge'
+import MokuroShelf from './MokuroShelf'
 import { useAIProviderStore } from '@/lib/store'
 import type { AnalysisLanguage, AnalysisResult, MokuroBlock, MokuroFile, MokuroPage } from '@/lib/types'
 
@@ -395,6 +398,18 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
   const [error, setError] = useState<string | null>(null)
   const zipInputRef = useRef<HTMLInputElement | null>(null)
   const [archiveStatus, setArchiveStatus] = useState('')
+  const [shelf, setShelf] = useState<LibraryMeta[]>([])
+  const [shelfError, setShelfError] = useState('')
+  const [shelfId, setShelfId] = useState<string | null>(null)
+  const [storageWarning, setStorageWarning] = useState('')
+  const importBusy = useRef(false)
+  const mounted = useRef(false)
+  const shelfRevisions = useRef<{pages:Record<number,string>;predicates:Record<number,string>}>({pages:{},predicates:{}})
+  useEffect(() => {
+    mounted.current = true
+    const batch = batchAbortControllerRef
+    return () => { mounted.current = false; batch.current?.abort() }
+  }, [])
   const [cacheOnly, setCacheOnly] = useState(false)
   const directoryInputRef = useRef<HTMLInputElement | null>(null)
   const bookVersion = useRef(0)
@@ -489,8 +504,15 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
 
   const mokuroProgressKey = useMemo(() => {
     if (!mokuroFile) return null
+    if (shelfId) return 'manga-learnjp:library:' + shelfId
     return createMokuroProgressKey({ mokuro: mokuroFile, mokuroName, directoryName })
-  }, [directoryName, mokuroFile, mokuroName])
+  }, [directoryName, mokuroFile, mokuroName, shelfId])
+
+  const refreshShelf = useCallback(async () => {
+    try { setShelf(await browserLibrary().list()); setShelfError('') }
+    catch { setShelfError('无法读取本地书架 / Local library unavailable') }
+  }, [])
+  useEffect(() => { void refreshShelf() }, [refreshShelf, mokuroFile])
 
   useEffect(() => {
     if (!mokuroFile || !mokuroProgressKey) return
@@ -499,6 +521,13 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
       ? selectedBlock.blockIndex
       : null
 
+    if (shelfId) {
+      const version = bookVersion.current
+      void browserLibrary().writeProgress(shelfId,{pageIndex:currentPageIndex,selectedBlockIndex}).catch(() => {
+        if (version === bookVersion.current) setStorageWarning('阅读进度保存失败 / Progress could not be saved')
+      })
+      return
+    }
     try {
       window.localStorage.setItem(mokuroProgressKey, serializeMokuroProgress({
         pageIndex: currentPageIndex,
@@ -507,7 +536,7 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
     } catch (progressError) {
       console.warn('Failed to persist Mokuro reading progress:', progressError)
     }
-  }, [currentPageIndex, mokuroFile, mokuroProgressKey, selectedBlock])
+  }, [currentPageIndex, mokuroFile, mokuroProgressKey, selectedBlock, shelfId])
 
   useEffect(() => {
     if (!voiceId) return
@@ -569,10 +598,22 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
     const pageAnalyses = pageSnapshot(pageIndex, nextCache, analysisLanguage)
     const directory = directoryHandleRef.current
     const version = bookVersion.current
+    const revisions = shelfRevisions.current
     const content = serializeMokuroPageAnalysisCache(pageIndex, pageAnalyses)
 
     await queueWrite(pageIndex, async () => {
       const key = `${mokuroProgressKey}:analysis:${pageIndex}`
+      let shelfFailed = false
+      if (shelfId) {
+        try {
+          await browserLibrary().writePage(shelfId,pageIndex,content,revisions.pages[pageIndex] ?? null)
+          revisions.pages[pageIndex] = content
+          if (version === bookVersion.current) setCacheStatus(UI_TEXT[analysisLanguage].savedBrowser)
+        } catch {
+          if (version === bookVersion.current) setStorageWarning('解析保存失败，请导出学习包备份 / Notes save failed; export a backup')
+          shelfFailed = true
+        }
+      }
       if (directory && sourceMokuroFile) {
         try {
           const dir = await directory.getDirectoryHandle(MOKURO_ANALYSIS_CACHE_DIRNAME, { create: true })
@@ -587,6 +628,10 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
           console.warn('Directory save failed', error)
         }
       }
+      if (shelfId) {
+        if (shelfFailed) throw Error('本地书架解析保存失败 / Local library save failed')
+        return
+      }
       try {
         localStorage.setItem(key, content)
       } catch {
@@ -594,7 +639,7 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
       }
       if (version === bookVersion.current) setCacheStatus(UI_TEXT[analysisLanguage].savedBrowser)
     })
-  }, [analysisLanguage, mokuroFile, mokuroProgressKey, queueWrite])
+  }, [analysisLanguage, mokuroFile, mokuroProgressKey, queueWrite, shelfId])
 
   const selectedKey = selectedBlock ? getCacheKey(selectedBlock) : null
   const notesFor = (key: string) => readCachedNotes(analysisCache, key, cacheOnly)
@@ -613,11 +658,27 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
     selectedDirectoryName: string,
     storageMode: CacheStorageMode,
     bookDirectory: BrowserFileSystemDirectoryHandle | null = null,
-    archive = false
+    archive = false,
+    zip?: Blob,
+    reopened?: LibraryBook
   ) => {
     const plan = planMokuroDirectoryImport(files)
     if (batchAbortControllerRef.current) throw new Error('请先结束批处理 / Finish batch first')
     const parsedMokuro = parseMokuroFileContent(await (await plan.mokuroFile.read()).text())
+    let prepared: LibraryBook | undefined
+    let saved = reopened
+    let warning = ''
+    if (!reopened) {
+      try {
+        setArchiveStatus('正在保存到本地书架… / Saving to library…')
+        prepared = await prepareLibraryBook(files,selectedDirectoryName,zip)
+        const existing = (await browserLibrary().list()).find(b=>b.id===prepared!.meta.id)
+        if (existing) saved = await browserLibrary().open(existing.id)
+      } catch {
+        prepared = undefined
+        warning = '漫画未保存到书架，下次需重新导入 / Not saved; re-import next time'
+      }
+    }
     let loadedCache: Record<string, AnalysisResult> = {}
     let errors = 0
     let rejected = 0
@@ -652,7 +713,7 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
         errors++
         console.warn('Failed to parse legacy Mokuro analysis cache:', cacheError)
       }
-    } else if (!archive && storageMode === 'browser') {
+    } else if (!prepared && !saved && !archive && storageMode === 'browser') {
       const browserCache = window.localStorage.getItem(getBrowserCacheKey(plan.mokuroFile.name))
       if (browserCache) {
         try {
@@ -679,7 +740,7 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
         if (block) affected.add(Number(page) + 1)
       }
     }
-    for (let pageIndex = 0; pageIndex < parsedMokuro.pages.length; pageIndex++) {
+    for (let pageIndex = 0; !prepared && !saved && pageIndex < parsedMokuro.pages.length; pageIndex++) {
       const page = parsedMokuro.pages[pageIndex]
       try {
         const local = window.localStorage.getItem(`${progressKey}:analysis:${pageIndex}`)
@@ -701,29 +762,78 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
         console.warn('Failed to read browser page analysis:', cacheError)
       }
     }
+    if (saved) {
+      for (const [page,raw] of Object.entries(saved.pages)) {
+        try { loadedCache = mergeShelfPage(parsedMokuro,Number(page),loadedCache,raw,timestamps.get(Number(page)) ?? 0) }
+        catch { errors++ }
+      }
+    }
     const [loadResult, grammarLoadResult] = await Promise.all([
       getJLPTDictionary(),
       getJLPTGrammarDictionary()
     ])
     loadedCache = calibrateAnalysisRecord(loadedCache, loadResult, grammarLoadResult)
+    let restoredProgress = { pageIndex: 0, selectedBlockIndex: null as number | null }
+    try {
+      restoredProgress = restoreMokuroProgress(saved ? serializeMokuroProgress(saved.meta.progress) : prepared ? null : window.localStorage.getItem(progressKey), parsedMokuro)
+    } catch { /* Invalid old progress is ignored. */ }
+    const importedPages = new Map(files.filter(f => /(?:^|\/)mokuro-analysis-cache\/predicates-\d+\.json$/.test(f.webkitRelativePath ?? '')).map(f => [f.name, f]))
+    if (prepared) {
+      try {
+        prepared.meta.progress = restoredProgress
+        for (let p=0;p<parsedMokuro.pages.length;p++) {
+          const entries = filterAnalysesByPageIndex(loadedCache,p)
+          if (Object.keys(entries).length) prepared.pages[p] = mergePersistablePage(p,entries,saved?.pages[p])
+          const original = importedPages.get(predicatePageName(p))
+          const raw = original ? await (await original.read()).text() : null
+          if (saved?.predicates[p] || raw) prepared.predicates[p] = mergePredicatePage(parsedMokuro,p,saved?.predicates[p],raw)
+        }
+        saved = await browserLibrary().save(prepared,saved)
+        void navigator.storage?.persist?.().catch(()=>false)
+        await refreshShelf()
+        toast.success('已保存到本地书架 / Saved to library')
+      } catch {
+        warning = '漫画或解析未能保存，请导出备份 / Library save failed; export a backup'
+      }
+    }
+    const savedId = saved?.meta.id ?? null
+    if (!mounted.current) return
     if (batchAbortControllerRef.current) {
       throw new Error('请先结束批处理 / Finish batch first')
     }
     bookVersion.current++
+    const revisions = {pages:{...saved?.pages},predicates:{...saved?.predicates}}
+    shelfRevisions.current = revisions
+    const version = bookVersion.current
+    setShelfId(savedId)
+    setStorageWarning(warning)
     directoryHandleRef.current = bookDirectory
     setPendingKey(null)
     setQuality({ rejected, errors, pages: Array.from(affected).sort((a,b) => a-b).join(', ') })
-    const importedPages = new Map(files.filter(f => /(?:^|\/)mokuro-analysis-cache\/predicates-\d+\.json$/.test(f.webkitRelativePath ?? '')).map(f => [f.name, f]))
     const localKey = (page: number) => `${progressKey}:${predicatePageName(page)}`
     setSupplement(null)
     predicatePages.current = createPredicatePages({
       read: async page => {
         const file = importedPages.get(predicatePageName(page))
+        if (savedId) {
+          return revisions.predicates[page] ?? (file ? await (await file.read()).text() : null)
+        }
         let local: string | null = null
         try { local = localStorage.getItem(localKey(page)) } catch { /* Read the directory instead. */ }
         return local || (file ? await (await file.read()).text() : null)
       },
       write: async (page, content) => {
+        let shelfFailed = false
+        if (savedId) {
+          try {
+            await browserLibrary().writePredicates(savedId,page,content,revisions.predicates[page] ?? null)
+            revisions.predicates[page] = content
+          }
+          catch {
+            if (version === bookVersion.current) setStorageWarning('谓语保存失败，请导出备份 / Predicate save failed; export a backup')
+            shelfFailed = true
+          }
+        }
         if (bookDirectory) {
           try {
             const dir = await bookDirectory.getDirectoryHandle(MOKURO_ANALYSIS_CACHE_DIRNAME, { create: true })
@@ -737,15 +847,10 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
             console.warn('Could not save predicates to directory', error)
           }
         }
-        localStorage.setItem(localKey(page), content)
+        if (!savedId) localStorage.setItem(localKey(page), content)
+        else if (shelfFailed) throw Error('Predicate save failed')
       }
     })
-    let restoredProgress = { pageIndex: 0, selectedBlockIndex: null as number | null }
-    try {
-      restoredProgress = restoreMokuroProgress(window.localStorage.getItem(progressKey), parsedMokuro)
-    } catch (progressError) {
-      console.warn('Failed to restore Mokuro reading progress:', progressError)
-    }
     const restoredBlock = restoredProgress.selectedBlockIndex === null
       ? null
       : parsedMokuro.pages[restoredProgress.pageIndex]?.blocks[restoredProgress.selectedBlockIndex]
@@ -776,7 +881,7 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
     setBatchFailures([])
     setBatchRangeFrom('1')
     setBatchRangeTo(String(parsedMokuro.pages.length))
-    setCacheOnly(archive)
+    setCacheOnly(archive || !!reopened)
     setCacheStorageMode(storageMode)
     setCacheStatus(Object.keys(loadedCache).length > 0 ? UI_TEXT[analysisLanguage].loadedCache : UI_TEXT[analysisLanguage].noCache)
     setError(null)
@@ -786,18 +891,45 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
   const openZip = async (event: ChangeEvent<HTMLInputElement>) => {
     const zip = event.target.files?.[0]
     event.target.value = ''
-    if (!zip) return
+    if (!zip || importBusy.current) return
+    importBusy.current = true
     setArchiveStatus(zh ? '正在打开 ZIP…' : 'Opening ZIP…')
     try {
       const { openArchive } = await import('@/lib/mokuro-archive')
       const files = await openArchive(zip)
-      await importDirectoryFiles(files, zip.name, 'browser', null, true)
+      await importDirectoryFiles(files, zip.name, 'browser', null, true, zip)
       toast(zh ? '仅查看缓存，不自动调用模型。可在「更多」中切换。' : 'Cached notes only. Change this under More.')
     } catch (error) {
       toast.error(error instanceof Error ? error.message : 'Cannot open ZIP')
     } finally {
+      importBusy.current = false
       setArchiveStatus('')
     }
+  }
+
+  const openShelfBook = async (id:string) => {
+    if (importBusy.current) return
+    importBusy.current = true
+    setArchiveStatus('正在打开本地漫画… / Opening local book…')
+    try {
+      const book = await browserLibrary().open(id)
+      const files = book.source.kind === 'zip'
+        ? await (await import('@/lib/mokuro-archive')).openArchive(book.source.blob)
+        : storedFiles(book.source)
+      await importDirectoryFiles(files,book.meta.sourceName,'browser',null,true,undefined,book)
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Cannot open saved book')
+      await refreshShelf()
+    } finally { importBusy.current=false; setArchiveStatus('') }
+  }
+
+  const removeShelfBook = async (id:string) => {
+    if (importBusy.current) return
+    importBusy.current = true
+    setArchiveStatus('正在删除… / Removing…')
+    try { await browserLibrary().remove(id); await refreshShelf() }
+    catch { toast.error('删除失败 / Could not remove book') }
+    finally { importBusy.current=false; setArchiveStatus('') }
   }
 
   const downloadBook = async () => {
@@ -829,7 +961,9 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
       directoryInputRef.current?.click()
       return
     }
-
+    if (importBusy.current) return
+    importBusy.current = true
+    setArchiveStatus('正在打开目录… / Opening folder…')
     try {
       const directoryHandle = await pickerWindow.showDirectoryPicker({ mode: 'readwrite' })
       const files = await collectDirectoryFiles(directoryHandle)
@@ -842,6 +976,9 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
       const message = directoryError instanceof Error ? directoryError.message : 'Failed to load Mokuro directory'
       setError(message)
       toast.error(message)
+    } finally {
+      importBusy.current=false
+      setArchiveStatus('')
     }
   }
 
@@ -849,7 +986,9 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
     const files = Array.from(event.target.files ?? []).map(file => createImportedFile(file))
     event.target.value = ''
 
-    if (files.length === 0) return
+    if (files.length === 0 || importBusy.current) return
+    importBusy.current=true
+    setArchiveStatus('正在打开目录… / Opening folder…')
 
     try {
       setCacheStorageMode('browser')
@@ -859,6 +998,9 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
       const message = directoryError instanceof Error ? directoryError.message : 'Failed to load Mokuro directory'
       setError(message)
       toast.error(message)
+    } finally {
+      importBusy.current=false
+      setArchiveStatus('')
     }
   }
 
@@ -906,7 +1048,7 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
         provider: selectedProvider,
         language: analysisLanguage
       })
-      if (version !== bookVersion.current) return
+      if (!mounted.current || version !== bookVersion.current) return
       const nextCache = {
         ...analysisCacheRef.current,
         [cacheKey]: result
@@ -914,10 +1056,10 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
       analysisCacheRef.current = nextCache
       setAnalysisCache(nextCache)
       await persistPageCache(selection.pageIndex, nextCache)
-      if (version !== bookVersion.current) return
+      if (!mounted.current || version !== bookVersion.current) return
       toast.success(analysisLanguage === 'zh' ? '已完成分析' : 'Analysis complete')
     } catch (analysisError) {
-      if (version !== bookVersion.current) return
+      if (!mounted.current || version !== bookVersion.current) return
       const message = analysisError instanceof Error ? analysisError.message : 'Failed to analyze selected text'
       setError(message)
       toast.error(message)
@@ -1296,6 +1438,8 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
     batchAbortControllerRef.current = null
     bookVersion.current++
     directoryHandleRef.current = null
+    setShelfId(null)
+    setStorageWarning('')
     setMokuroFile(null)
     setCacheOnly(false)
     setLoadedImage(null)
@@ -1457,6 +1601,7 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
     <div className={`w-full max-w-7xl mx-auto ${mokuroFile ? 'space-y-1' : 'space-y-6'}`}>
       {mokuroFile && (
         <nav aria-label={zh ? '漫画阅读' : 'Manga reader'} className="sticky top-0 z-20 flex items-center gap-1 rounded-lg bg-gray-950 px-2 py-1 text-sm text-white sm:gap-3">
+          <button type="button" aria-label={zh ? '返回书架' : 'Back to library'} title={zh ? '返回书架' : 'Back to library'} disabled={!!archiveStatus || isBatchAnalyzing || !!pendingKey} onClick={resetReader} className="p-2 disabled:opacity-40"><BookOpenCheck size={18}/></button>
           <h1 className="min-w-0 flex-1 truncate font-semibold" title={mokuroFile.title || mokuroName || ''}>{mokuroFile.title || mokuroName}</h1>
           <button type="button" aria-label={t.previousPage} disabled={currentPageIndex === 0} onClick={() => goToPage(currentPageIndex - 1)} className="p-2.5 disabled:opacity-40"><ChevronLeft size={18} /></button>
           <input type="number" aria-label={t.page} min={1} max={pageCount} value={currentPageIndex + 1} onChange={e => goToPage(Number(e.target.value) - 1)} className="w-14 rounded border border-white/20 bg-gray-950 p-1 text-center" />
@@ -1465,6 +1610,8 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
           <button type="button" aria-expanded={moreOpen} aria-controls="mokuro-tools" onClick={() => setMoreOpen(!moreOpen)} className="rounded border border-white/20 px-3 py-2">{zh ? '更多' : 'More'}</button>
         </nav>
       )}
+      {storageWarning && <p role="alert" className="rounded bg-amber-950/70 p-2 text-sm text-amber-100">{storageWarning}</p>}
+      {!mokuroFile && <MokuroShelf books={shelf} error={shelfError} busy={!!archiveStatus} zh={zh} onOpen={openShelfBook} onRemove={removeShelfBook}/>}
       <div id="mokuro-tools" hidden={!!mokuroFile && !moreOpen} className="rounded-2xl border border-gray-700 bg-white/5 backdrop-blur-xl p-4 md:p-5">
         {mokuroFile && <div className="mb-3 flex gap-4 text-sm text-cyan-200">
           <button type="button" onClick={onOpenWordBank}>{zh ? '生词本' : 'Word bank'}</button>
@@ -1508,14 +1655,14 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
               <FolderOpen size={16} />
               {t.chooseDirectory}
             </button>
-            <button
+            {mokuroFile && <button
               onClick={resetReader}
               disabled={!!archiveStatus || isBatchAnalyzing || (!mokuroFile && imageFiles.length === 0)}
               className="inline-flex items-center justify-center gap-2 rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-sm font-medium text-gray-200 transition-colors hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-50"
             >
               <Trash2 size={16} />
-              {t.reset}
-            </button>
+              {zh ? '返回书架' : 'Back to library'}
+            </button>}
           </div>
         </div>
 
@@ -1681,7 +1828,7 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
                 </span>}
               </p>
               <p className="mt-0.5 text-[11px] text-gray-500">
-                {cacheStorageMode === 'directory' ? DIRECTORY_CACHE_DISPLAY_PATH : 'localStorage'}
+                {shelfId ? 'IndexedDB' : cacheStorageMode === 'directory' ? DIRECTORY_CACHE_DISPLAY_PATH : 'localStorage'}
               </p>
             </div>
           </div>
@@ -1873,13 +2020,13 @@ export default function MokuroReader({ onBookOpen, onOpenWordBank, onReview }: R
 
           {wide ? panel : selectedBlock && sheetOpen ? createPortal(panel, document.body) : null}
         </div>
-      ) : (
+      ) : !shelf.length ? (
         <div className="rounded-2xl border border-dashed border-white/15 bg-white/5 p-8 text-center">
           <FolderOpen className="mx-auto mb-3 h-10 w-10 text-gray-500" />
           <h3 className="font-semibold text-white">{t.loadStartTitle}</h3>
           <p className="mt-2 text-sm text-gray-400">{t.loadStartBody}</p>
         </div>
-      )}
+      ) : null}
     </div>
   )
 }

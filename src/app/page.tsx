@@ -1,6 +1,6 @@
 'use client'
 
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import ImageUploader from '@/components/ImageUploader'
 import MokuroReader from '@/components/MokuroReader'
 import ReadingModeViewer from '@/components/ReadingModeViewer'
@@ -25,6 +25,12 @@ export default function Home() {
   const [isReviewOpen, setIsReviewOpen] = useState(false)
   const [bookOpen, setBookOpen] = useState(false)
   const reading = analysisMode === 'mokuro' && bookOpen
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      try { if (localStorage.getItem('manga-learnjp:last-mode') === 'mokuro') setAnalysisMode('mokuro') } catch {}
+    },0)
+    return () => window.clearTimeout(timer)
+  }, [])
 
   const openReview = () => {
     setIsWordBankOpen(false)
@@ -60,6 +66,8 @@ export default function Home() {
   const clearError = () => setError(null)
 
   const setMode = (mode: AnalysisMode) => {
+    try { localStorage.setItem('manga-learnjp:last-mode',mode) } catch {}
+    setBookOpen(false)
     setAnalysisMode(mode)
     setAnalysisResult(null)
     setReadingModeResult(null)
@@ -78,7 +86,7 @@ export default function Home() {
           initial={{ opacity: 0, y: 20 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.6 }}
-          className={reading ? 'hidden' : 'text-center mb-8'}
+          className={analysisMode === 'mokuro' ? 'hidden' : 'text-center mb-8'}
         >
           <h1 className="text-3xl md:text-5xl font-bold bg-gradient-to-r from-purple-400 to-pink-400 bg-clip-text text-transparent mb-3">
             Learn Japanese Through Manga
@@ -123,7 +131,13 @@ export default function Home() {
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.6, delay: 0.2 }}
           >
-            {analysisMode === 'text' ? (
+            {analysisMode === 'mokuro' ? (
+              <nav aria-label="Analysis mode" className="flex flex-wrap gap-2 text-sm">
+                <button type="button" onClick={() => setMode('image')} className="rounded-lg border border-white/10 px-3 py-2 text-gray-300">Image Analyzer</button>
+                <button type="button" aria-current="page" className="rounded-lg bg-amber-500/20 px-3 py-2 font-medium text-amber-100">Mokuro Reader</button>
+                <button type="button" onClick={() => setMode('text')} className="rounded-lg border border-white/10 px-3 py-2 text-gray-300">Text Analyzer</button>
+              </nav>
+            ) : analysisMode === 'text' ? (
               <TextInput
                 onAnalysisComplete={handleAnalysisComplete}
                 onError={handleError}

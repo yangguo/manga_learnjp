@@ -14,6 +14,7 @@ CI 通过 `npm run check:docs`(`scripts/check-docs-index.mjs`)校验本索引列
 
 ## Mokuro 阅读器
 
+- **本地书架** — 漫画、解析与续读持久化: [spec](specs/2026-12-19-mokuro-local-library-design.md) · [plan](plans/2026-12-19-mokuro-local-library.md)
 - **页范围批量分析** — 选起止页一次性批量分析该范围所有 OCR 块。 [spec](specs/2026-07-04-mokuro-page-range-batch-design.md) · [plan](plans/2026-07-04-mokuro-page-range-batch-plan.md)
 - **每页缓存与批处理 UX** — 拆分单文件缓存为每页缓存,批处理运行时可翻页查看已分析结果。 [spec](specs/2026-07-04-mokuro-per-page-cache-design.md) · [plan](plans/2026-07-04-mokuro-per-page-cache-plan.md)
 - **布局与分析展示简化** — 分析结果移到右侧栏,简化展示(翻译、非初阶词汇、语法)。 [spec](specs/2026-07-04-mokuro-reader-layout-design.md) · [plan](plans/2026-07-04-mokuro-reader-layout-plan.md)
