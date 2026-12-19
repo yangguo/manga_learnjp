@@ -4,12 +4,12 @@ set -euo pipefail
 usage() {
   cat <<'USAGE'
 Usage:
-  scripts/process-mokuro-colab.sh INPUT.pdf [OUTPUT.zip]
+  scripts/process-mokuro-colab.sh INPUT.pdf|IMAGES.zip [OUTPUT.zip]
 
 Environment overrides:
   COLAB_GPU=T4              GPU type passed to colab new. Set empty for CPU.
   COLAB_DPI=220             PDF render DPI for pdftoppm.
-  COLAB_SESSION_NAME=name   Reuse/set a specific session name.
+  COLAB_SESSION_NAME=name   Set a new session name.
   COLAB_KEEP_SESSION=1      Do not stop the Colab session after completion.
 
 The output zip contains:
@@ -43,7 +43,7 @@ fi
 base_name="$(basename "$input_pdf")"
 volume_name="${base_name%.*}"
 volume_name="$(printf '%s' "$volume_name" | sed 's/[^A-Za-z0-9._-]/-/g')"
-if [[ -z "$volume_name" ]]; then
+if [[ ! "$volume_name" =~ ^[A-Za-z0-9] ]]; then
   volume_name="volume"
 fi
 
@@ -51,11 +51,17 @@ output_zip="${2:-output/pdf/${volume_name}-mokuro-output.zip}"
 mkdir -p "$(dirname "$output_zip")"
 
 dpi="${COLAB_DPI:-220}"
-gpu="${COLAB_GPU:-T4}"
-session_name="${COLAB_SESSION_NAME:-mokuro-${volume_name}}"
+gpu="${COLAB_GPU-T4}"
+session_name="${COLAB_SESSION_NAME:-mokuro-$$-$RANDOM}"
+created=0
 keep_session="${COLAB_KEEP_SESSION:-0}"
 
-remote_pdf="/content/${volume_name}.pdf"
+case "$input_pdf" in
+  *.[zZ][iI][pP]) suffix=zip ;;
+  *.[pP][dD][fF]) suffix=pdf ;;
+  *) usage >&2; exit 2 ;;
+esac
+remote_pdf="/content/${volume_name}.$suffix"
 remote_work="/content/${volume_name}-mokuro-work"
 remote_zip="/content/${volume_name}-mokuro-output.zip"
 remote_script="$(mktemp -t mokuro-colab-XXXXXX.py)"
@@ -72,7 +78,7 @@ dpi_json="$(json_quote "$dpi")"
 
 cleanup() {
   rm -f "$remote_script"
-  if [[ "$keep_session" != "1" ]]; then
+  if [[ "$created" == 1 && "$keep_session" != "1" ]]; then
     OAUTHLIB_RELAX_TOKEN_SCOPE=1 colab stop -s "$session_name" >/dev/null 2>&1 || true
   fi
 }
@@ -80,6 +86,9 @@ trap cleanup EXIT
 
 cat > "$remote_script" <<PY
 import inspect
+import json
+import re
+import zipfile
 import os
 import shutil
 import subprocess
@@ -107,18 +116,24 @@ def main():
     shutil.rmtree(WORK_DIR, ignore_errors=True)
     VOLUME_DIR.mkdir(parents=True, exist_ok=True)
 
-    run_command('apt-get update && apt-get install -y poppler-utils', shell=True)
     run_command([sys.executable, '-m', 'pip', 'install', '-U', 'mokuro'])
-    run_command([
-        'pdftoppm',
-        '-jpeg',
-        '-r',
-        DPI,
-        str(PDF_PATH),
-        str(VOLUME_DIR / 'page'),
-    ])
+    if PDF_PATH.suffix == '.zip':
+        with zipfile.ZipFile(PDF_PATH) as archive:
+            pages = [e for e in archive.infolist() if not e.is_dir()
+                     and Path(e.filename).suffix.lower() in {'.jpg','.jpeg','.png','.webp','.bmp'}
+                     and not any(p.startswith(('.', '__MACOSX')) for p in Path(e.filename).parts)]
+            if sum(e.file_size for e in pages) > 4 * 1024**3:
+                raise ValueError('ZIP too large')
+            pages.sort(key=lambda e: [int(s) if s.isdigit() else s.lower() for s in re.split(r'([0-9]+)', e.filename)])
+            for i, entry in enumerate(pages, 1):
+                dest = VOLUME_DIR / (f'page-{i:05d}' + Path(entry.filename).suffix.lower())
+                with archive.open(entry) as src, dest.open('xb') as out:
+                    shutil.copyfileobj(src, out)
+    else:
+        run_command('apt-get update && apt-get install -y poppler-utils', shell=True)
+        run_command(['pdftoppm', '-jpeg', '-r', DPI, str(PDF_PATH), str(VOLUME_DIR / 'page')])
 
-    rendered_pages = sorted(VOLUME_DIR.glob('*.jpg'))
+    rendered_pages = sorted(VOLUME_DIR.iterdir())
     print(f'Rendered pages: {len(rendered_pages)}', flush=True)
     if not rendered_pages:
         raise RuntimeError('PDF rendering produced no JPEG pages')
@@ -139,6 +154,8 @@ def main():
     if not mokuro_file.is_file():
         raise RuntimeError(f'Mokuro output not found: {mokuro_file}')
 
+    if len(json.loads(mokuro_file.read_text())['pages']) != len(rendered_pages):
+        raise RuntimeError('Mokuro skipped pages')
     archive_path = shutil.make_archive(str(ZIP_BASE), 'zip', WORK_DIR)
     print(f'Created archive: {archive_path}', flush=True)
     print(f'Archive size bytes: {os.path.getsize(archive_path)}', flush=True)
@@ -157,21 +174,16 @@ else
   OAUTHLIB_RELAX_TOKEN_SCOPE=1 "${colab_cmd[@]}" new -s "$session_name"
 fi
 
-echo "Uploading PDF to $remote_pdf"
+created=1
+echo "Uploading input to $remote_pdf"
 OAUTHLIB_RELAX_TOKEN_SCOPE=1 "${colab_cmd[@]}" upload -s "$session_name" "$input_pdf" "$remote_pdf"
 
 echo "Running remote mokuro job"
-set +e
 OAUTHLIB_RELAX_TOKEN_SCOPE=1 "${colab_cmd[@]}" exec -s "$session_name" -f "$remote_script"
-exec_status=$?
-set -e
-if [[ "$exec_status" -ne 0 ]]; then
-  echo "colab exec returned non-zero; checking whether remote zip was created" >&2
-fi
 
 if ! OAUTHLIB_RELAX_TOKEN_SCOPE=1 "${colab_cmd[@]}" ls -s "$session_name" "$remote_zip" >/dev/null; then
   echo "Remote mokuro zip was not found: $remote_zip" >&2
-  exit "$exec_status"
+  exit 1
 fi
 
 echo "Downloading $remote_zip to $output_zip"

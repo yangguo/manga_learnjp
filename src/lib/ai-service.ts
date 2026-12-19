@@ -57,7 +57,7 @@ Concatenating the sentence fields must reproduce the original text in order, ign
 Keep each predicate surface a literal substring of its sentence. Use [] if none. Do not duplicate conjugation notes in grammar.
 Use the actual wording from the sentence for word and grammar labels whenever possible.`
 
-function bubblePrompt(text: string, language: AnalysisLanguage, neighbors: string[]) {
+export function bubblePrompt(text: string, language: AnalysisLanguage, neighbors: string[]) {
   const nearby = Array.isArray(neighbors) ? neighbors.filter(s => typeof s === 'string').slice(0, 6).map(s => s.slice(0, 180)) : []
   return `Teach Japanese manga in ${language === 'zh' ? 'Simplified Chinese' : 'English'}. Return only JSON:
 {"extractedText":"target","translation":"translation","summary":"","sentences":[{"sentence":"literal target slice","translation":"natural translation","context":"","words":[{"word":"dictionary form","surface":"literal substring","reading":"kana","meaning":"contextual meaning","partOfSpeech":"pos"}],"grammar":[{"pattern":"standard Japanese construction","surfaceParts":["exact substring"],"explanation":"function in this sentence","example":""}],${predicateSchema.slice(1,-1)}}]}
@@ -69,7 +69,7 @@ ${predicateInstructions(language)}
 ${JSON.stringify({ nearby, target: text })}`
 }
 
-function validateBubble(result: AnalysisResult, text: string, language: AnalysisLanguage, model: string) {
+export function validateBubble(result: AnalysisResult, text: string, language: AnalysisLanguage, model: string) {
   const compact = (s: string) => s.replace(/\s/g, '')
   if (!Array.isArray(result.sentences) || !result.sentences.length ||
       compact(result.sentences.map(s => s.sentence).join('')) !== compact(text)) {

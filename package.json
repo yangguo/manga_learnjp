@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
+    "manga": "tsx scripts/manga.ts",
     "analyze-book": "tsx scripts/analyze-book.ts",
     "check:mokuro": "tsx scripts/check-mokuro.ts",
     "dev": "next dev --webpack",
@@ -40,6 +41,7 @@
     "zustand": "^4.4.0"
   },
   "devDependencies": {
+    "sharp": "0.34.5",
     "@netlify/plugin-nextjs": "^5.14.3",
     "baseline-browser-mapping": "^2.10.42",
     "csv-parse": "^7.0.1",

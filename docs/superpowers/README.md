@@ -8,6 +8,8 @@ CI 通过 `npm run check:docs`(`scripts/check-docs-index.mjs`)校验本索引列
 
 ## 顶层路线图
 
+- 漫画卷处理 CLI 与 Codex Skill：[设计](specs/2026-12-13-manga-pipeline.md) · [实现计划](plans/2026-12-13-manga-pipeline.md)
+
 - **JLPT 备考能力评估与开发路线图** — 产品定位、能力基线、里程碑 M1–M5。 [文档](2026-07-10-jlpt-prep-assessment.md)
 
 ## Mokuro 阅读器

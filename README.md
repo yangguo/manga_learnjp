@@ -2,6 +2,23 @@
 
 A Next.js application for learning Japanese from manga pages, PDF-derived Mokuro output, and AI-assisted sentence analysis.
 
+## 漫画卷流水线（Node 22，先 npm ci）
+
+```sh
+npm run manga -- "卷一.pdf" "卷二.zip"   # 仅预览，不写入、不联网
+npm run manga -- "卷一.pdf" --run --budget-cny 10 --concurrency 2
+npm run manga -- "已有 Mokuro 目录" --run  # 仅用缓存打包，缺解析则停止
+npm run manga -- "卷一.pdf" --run --upload  # 复用上次结果，私有上传
+```
+
+支持 PDF、仅含页面的图片 ZIP（数字顺序）、Colab ZIP、Mokuro 目录及阅读包。多卷按顺序处理，出错即停。PDF/图片 ZIP 的 --run 会先把整个输入发到 Colab，即使预算为零；请只放漫画，先安装 google-colab-cli 并登录。已有 OCR 不用 Colab。并发 1–4。
+
+补解析需在 .env.local 配置 OPENAI_FORMAT_API_URL=https://api.deepseek.com、OPENAI_FORMAT_MODEL=deepseek-flash 和 OPENAI_FORMAT_API_KEY。仅发送目标文字和上下文。默认预算为零；正数按卷累计，仅限本工具的模型调用。按 [DeepSeek 高峰价格](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/) 估算，每百万 token 命中/未命中/输出为 0.04/2/8 元。预留最大输出和输入估值，失联不退预留，不等于实际账单。每次最多三轮；先查余额和 usage.json 再决定是否增加预算。
+
+结果在 output/manga/内容指纹/ 下：ocr.zip（若转换）、逐气泡 JSON、usage.json、pending.json、review.json 和 book.mangajp.zip。结构通过不保证语义准确；按复核清单比对原图，纠正源目录的页缓存或工作目录中生成的气泡 JSON 后再跑。改 OCR 或图片会形成新卷。非正常退出留下 lock 时，先核对文件内 PID 并确认进程已退出，再移走该卷 lock。勿共享整个目录。
+
+Drive 可选：在 Google Cloud 项目启用 Drive API，使用自己的 OAuth 客户端授权 drive.file 范围，取得短期访问令牌并在本地设置 GOOGLE_DRIVE_ACCESS_TOKEN（不要提交）。仅 --run --upload 会上传到本人 My Drive 根目录，文件名含摘要；同名检查限当前应用可见文件，不覆盖。401 时换同一账号的令牌，断线后重跑原命令；保留私有 .drive.json 供续传。仅回读大小、SHA-256 和私有状态通过后输出链接。
+
 ## Current Features
 
 - **Image Analyzer**: Upload a manga image and let the app choose the best analysis path automatically.
